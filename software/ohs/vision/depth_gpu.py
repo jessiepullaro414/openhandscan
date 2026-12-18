@@ -32,7 +32,8 @@ Pipeline (all on the GPU; only the images go up and the depth comes down)
    neighbours and the minimum are exchanged in local memory, one barrier per step, and the next
    step's inputs are prefetched. A work-group holds several such lines (``GpuTuning.lines_v`` /
    ``lines_h``; fewer where a wide range would exceed the GPU's work-group limit, see
-   :func:`group_lines`: the same result). The vertical kernel stores the top-down path costs (8 bit), adds
+   :func:`group_lines`, and one row in the horizontal kernel where a team is larger than 16, see
+   ``GpuTuning.lines_h_wide``: the same result). The vertical kernel stores the top-down path costs (8 bit), adds
    the bottom-up ones and keeps the sum relative to its per-pixel minimum (8 bit, saturated; the
    minimum is stored apart, so the reconstruction is exact wherever the result is decided). The
    horizontal kernel does the same along rows and then picks the disparity.
@@ -935,7 +936,17 @@ class GpuTuning:
     p2: int = 100  # SGM penalty for a larger jump; cost + p2 must stay <= 255 (8-bit path costs)
     lines_v: int = 16  # columns per work-group in the vertical aggregation (fewer where the GPU needs it: group_lines)
     lines_h: int = 2  # rows per work-group in the horizontal aggregation (fewer where the GPU needs it: group_lines)
+    # ... and at most this many where a line's team is larger than WIDE_TEAM work-items (more than 256 disparities).
+    # Measured 2026-12-18 on the Radeon 680M, taking turns, the same depth bit for bit: at 1280x800 the matcher takes
+    # 97.7 / 104.6 / 108.8 / 125.0 / 156.1 ms with one row against 102.9 / 112.2 / 114.9 / 131.4 / 164.9 ms with two
+    # (288 / 304 / 336 / 400 / 496 disparities), at 640x400 with 304 disparities 31.3 against 32.7 ms; up to 256
+    # disparities two rows are faster (1280x800: 82.2 against 87.4 ms at 256, 70.1 against 77.7 at 192; 640x400:
+    # 19.8 against 23.1 at 160). Not measured on another graphics card.
+    lines_h_wide: int = 1
     dpt: int = 16  # disparities per work-item (8 or 16; the disparity count must be a multiple)
+
+
+WIDE_TEAM = 16  # work-items a path line: larger teams take the kernels' other reduction (TSP in the program)
 
 
 def group_lines(team: int, lines: int, limit: int) -> int:
@@ -1087,7 +1098,8 @@ class GpuStereoMatcher:
         dev_limit = int(self.dev.device.max_work_group_size)
         lim_v = lim_h = dev_limit
         for attempt in range(2):
-            self._lines = (group_lines(ts, t.lines_v, lim_v), group_lines(ts, t.lines_h, lim_h))
+            want_h = t.lines_h if ts <= WIDE_TEAM else min(int(t.lines_h), max(int(t.lines_h_wide), 1))
+            self._lines = (group_lines(ts, t.lines_v, lim_v), group_lines(ts, want_h, lim_h))
             prg = self.dev.program(_SOURCE, self._options(w, h))
             self._k = {n: cl.Kernel(prg, n) for n in names}
             self._k["lk_window_e2"] = cl.Kernel(prg, "lk_window")  # a second binding: the squared residual
@@ -1098,7 +1110,8 @@ class GpuStereoMatcher:
             lim_v, lim_h = min(lim_v, kv), min(lim_h, kh)
         if self._lines != (int(t.lines_v), int(t.lines_h)):
             log.debug("GPU matcher: %d disparities (%d work-items a line), %d columns / %d rows per work-group "
-                      "instead of %d / %d (the GPU allows %d work-items per group); the same depth",
+                      "instead of %d / %d (the GPU allows %d work-items per group; one row where a line has more "
+                      "than 16 work-items); the same depth",
                       self.num_disparities, ts, self._lines[0], self._lines[1], t.lines_v, t.lines_h, dev_limit)
         self._check_limits()
         ctx, mf = self.dev.ctx, cl.mem_flags
