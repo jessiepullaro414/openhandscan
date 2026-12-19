@@ -1319,7 +1319,9 @@ class FramePipeline:
             self._settle_filter()
             left_r, right_r = self.rectifier.rectify(nxt.left, nxt.right)
             rect_ms = _ms(t0)
-            nc = self.near.check(left_r, right_r, self._near_on) if self.near is not None else None
+            nc = None
+            if self.near is not None:  # kept beside the depth like a check made in the frame's own turn
+                nc = self._near_check(left_r, right_r, nxt, _frame_digest(nxt) if self.depth_cache is not None else None)
             est = self._estimator_for(nc)
             job = est.start(left_r, right_r, sigma=self.has_confidence)
         except Exception as exc:  # noqa: BLE001
@@ -1625,10 +1627,11 @@ class FramePipeline:
                 mine_est.drop()
                 mine = None
             t0 = time.perf_counter()
-            if cache is not None and mine is None:  # the depth kept by an earlier pass (module docstring)
+            if cache is not None:  # the depth kept by an earlier pass (module docstring)
                 settings = self._depth_settings_digest(wide=want_wide)
                 cache_key = _cache_key(int(frame.index), frame_digest, settings)
-                kept = cache.get(cache_key, int(frame.index))
+                if mine is None:  # a depth begun ahead is collected, and kept below like any other
+                    kept = cache.get(cache_key, int(frame.index))
             if kept is not None:
                 depth, sigma = kept[0], kept[1]
                 est = self.depth_estimator  # its device buffer is not this frame's: the filter uploads the map
