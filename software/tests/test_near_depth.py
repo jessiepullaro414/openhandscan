@@ -459,6 +459,8 @@ def test_a_pass_at_given_poses_that_finds_the_frame_kept_does_not_make_the_wide_
         res = later.process(near, pose=np.eye(4))
         assert c.stats()["hits"] == 1 and np.array_equal(res.depth, made.depth) and res.extra["near"]["wide"]
         assert later._wide is None  # found kept: its matcher (1.1 GB on a graphics card at full size) is never made
+        # the near check itself was read too, not made again: the same numbers, so the same switch
+        assert c.stats()["near_hits"] == 1 and res.extra["near"] == made.extra["near"]
     c.remove()
 
 
