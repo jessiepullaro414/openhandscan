@@ -154,6 +154,21 @@ CHECK_VIEW_INLIERS = 0.5  # ... and under this share of them on the plane was re
 #: one view out) is over this (mm). On the stored fits: 2026-12-15's horizontal_2 0.97 (about 1.2 mm off in scans),
 #: its vertical lasers 0.38 and 0.47
 CHECK_DEPTH_MM = 0.8
+#: "views_disagree": at least CHECK_VIEWS_OFF_MIN of a laser's views, and this share (or more) of them (each with
+#: >= MIN_POINTS_PER_OBS points), have under VIEW_OFF_INLIERS of their points on the fitted sheet. Then the views do not
+#: agree on where the sheet is and cannot tell which is right (the Lasers step says so and grades the step poor). The
+#: limit rests on a narrow base, 11 sheets the scans' own stereo judged (lstep, 2026-12-20): 2 wrong ones, 12-17 23:46
+#: horizontal_2 (0.308 of its views off, 4 of 13; 3.8 deg off in the scan) and 12-14 vertical (0.857, 6 of 7; 2.5 deg
+#: off), and 9 right ones, at most 0.143 (12-16 horizontal_2, 2 of 14 views on a sheet 0.71 deg off). With 9 views or
+#: fewer two off views already reach the share, so a right laser with two such views would be called poor there. One
+#: stray view (12-15 horizontal_2: 1 of 11 views, 21 deg off) never counts: it is dropped and named as before
+CHECK_VIEWS_OFF_SHARE = 0.20
+CHECK_VIEWS_OFF_MIN = 2
+VIEW_OFF_INLIERS = 0.5
+#: the off views' own sheet (``second_sheet``) is fitted only from this many views: two lines lie on a plane at almost
+#: any turn. The step says "turned" only when all of them lie on it and it is turned at least SECOND_SHEET_TURN_DEG
+SECOND_SHEET_MIN_VIEWS = 3
+SECOND_SHEET_TURN_DEG = 0.5
 DEPTH_GOOD_MM = 0.5  # up to this the depth error is good, up to CHECK_DEPTH_MM fair, above weak
 DEPTH_AT_MM = 300.0  # the depth (mm, camera z) the depth error is said at: the middle of the working range
 DEPTH_MIN_VIEWS = 4  # fewer views with points: no depth error (leaving one out leaves too little)
@@ -455,8 +470,41 @@ def _fit_one(name: str, per_obs: list[tuple[int, np.ndarray]], observations: Seq
         views_rejected=[o["index"] for o in per_obs_rep
                         if o["n_points"] >= CHECK_VIEW_POINTS and o["n_inliers"] < CHECK_VIEW_INLIERS * o["n_points"]],
         **_view_spread(used, mask, plane),
+        **_views_off(used, per_obs_rep, plane, thresh),
     )
     return plane, entry
+
+
+def _views_off(used: list[tuple[int, np.ndarray]], per_obs_rep: list[dict], plane: LaserPlane, thresh: float) -> dict:
+    """The views whose points lie mostly off the fitted sheet (every view the fit used, however few its points):
+    ``views_off`` (observation indices), ``views_off_share`` and ``second_sheet``: those views' points fitted on their
+    own (RANSAC, same threshold) - how many of them lie on it (``views``: half their points or more), of how many
+    (``of``), its turn against the fitted sheet in degrees and its rms; None with fewer than
+    :data:`SECOND_SHEET_MIN_VIEWS` such views or no fit.
+    Report only: the plane is not changed."""
+    off = [k for k, o in enumerate(per_obs_rep) if o["n_inliers"] < VIEW_OFF_INLIERS * o["n_points"]]
+    out: dict = {"views_off": [per_obs_rep[k]["index"] for k in off],
+                 "views_off_share": round(len(off) / len(per_obs_rep), 4) if per_obs_rep else 0.0, "second_sheet": None}
+    if len(off) < SECOND_SHEET_MIN_VIEWS:
+        return out
+    groups = [used[k][1] for k in off]
+    try:
+        n, d, _, rms = fit_plane_ransac(np.vstack(groups), thresh=thresh, iters=1000, seed=1,
+                                        min_inliers=MIN_POINTS_PER_OBS)
+    except ValueError:
+        return out
+    n = np.asarray(n, dtype=np.float64)
+    on = sum(int(np.mean(np.abs(P @ n + d) < thresh) >= VIEW_OFF_INLIERS) for P in groups)
+    out["second_sheet"] = {"views": int(on), "of": len(off), "turn_deg": round(_angle_deg(n, plane.normal), 2),
+                           "rms_mm": round(float(rms), 3)}
+    return out
+
+
+def _angle_deg(a: Any, b: Any) -> float:
+    """Angle (deg) between two sheets given by their normals, whichever side each normal points to."""
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    c = abs(float(a @ b)) / (float(np.linalg.norm(a)) * float(np.linalg.norm(b)))
+    return math.degrees(math.acos(min(1.0, c)))
 
 
 def _view_spread(used: list[tuple[int, np.ndarray]], mask: np.ndarray, plane: LaserPlane) -> dict:
@@ -544,7 +592,8 @@ def depth_error_mm(normal: Any, d: float, planes: Sequence[Any] | None, K: np.nd
 def fit_checks(report: dict, camera: tuple[np.ndarray, tuple[int, int], float] | None = None) -> list[str]:
     """X4r-11 3b: mark each fitted laser of a :func:`fit_laser_planes` report whose fit is clearly worse than a good
     one's: ``report["lasers"][name]["check"] = {"recommended": bool, "why": [...]}`` (``why``: ``"rms"``,
-    ``"rms_vs_others"``, ``"inliers"``, ``"views_rejected"``, ``"depth"``; the CHECK_* constants). With ``camera``
+    ``"rms_vs_others"``, ``"inliers"``, ``"views_rejected"``, ``"views_disagree"``, ``"depth"``; the CHECK_* constants;
+    ``"views_disagree"``: the step is graded poor, ``ohs.server.calib_results``). With ``camera``
     (``(K, image_size, baseline_mm)``, rectified) each laser also gets ``depth_error_mm`` (:func:`depth_error_mm` at
     :data:`DEPTH_AT_MM`; None with too few views), and ``"depth"`` over :data:`CHECK_DEPTH_MM`. A sheet that cannot
     measure depth well (its ``sheet`` entry, a short lever) gets neither: it has its own message. Returns the names
@@ -568,6 +617,9 @@ def fit_checks(report: dict, camera: tuple[np.ndarray, tuple[int, int], float] |
             why.append("inliers")
         if e.get("views_rejected"):
             why.append("views_rejected")
+        if (len(e.get("views_off") or []) >= CHECK_VIEWS_OFF_MIN
+                and float(e.get("views_off_share") or 0.0) >= CHECK_VIEWS_OFF_SHARE):
+            why.append("views_disagree")
         if camera is not None:
             depth = depth_error_mm(e.get("normal"), float(e.get("d") or 0.0), e.get("view_planes"), *camera)
             e["depth_error_mm"] = None if depth is None else round(depth, 2)

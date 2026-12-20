@@ -12017,6 +12017,65 @@ Limits: one scan, one part with a repeating shape; simulated losses on the bed; 
 to hold before it comes back: a way to tell the right place from a look-alike one repeat away (the evidence numbers
 cannot), shown on the slowed replay and on a second scan.
 
+## The Lasers step when a laser's views disagree about its sheet (2026-12-20)
+
+**What was wrong.** The Lasers step of 2026-12-17 23:46 stored a second horizontal sheet that the scans made right
+after it contradict by 3.8 to 4.4 degrees, and graded the step usable. Replayed from its saved recording (65 frames,
+13 views of that laser):
+
+- In views 1 to 5 (the first 47 s) the laser's line lies 2.7 to 3.0 degrees out of the sheet that views 6 to 13 (59 to
+  111 s) share; those later views are within 0.6 degrees of it. Each view's line is straight to 0.02 to 0.08 mm. The
+  other three lasers kept their sheets in the same views (the other horizontal laser fits its sheet within 0.22 mm at
+  the same board positions, so the board's position is not the fault).
+- The robust fit kept the larger group, which is the stored sheet, and dropped the rest view by view. The step's
+  numbers (median residual 0.154 mm, the spread between views, the depth error) are taken from the kept views only, so
+  it came out usable. Its 95th-percentile residual was 4.15 mm.
+- The scan started two minutes later shows a third sheet, 4.3 degrees from the stored one on the other side. All
+  three turn about one axis near the laser's pointing direction. No fit from that recording agrees with that scan
+  (stored 4.27 degrees, the early views alone 7.09, all views 5.04): the right answer was to refuse, not to refit.
+  The recording does not show why the line turned.
+- The step of 2026-12-14 has a second case: its vertical laser has 6 of 7 views with under half their points on the
+  sheet. There the line runs along a column of the board's square edges and its centre zig-zags 4 to 7 px, so each
+  view's points are 0.9 to 1.0 mm off their own line. The scan shows that sheet about 2.5 degrees off; no refit of
+  the recording agrees with the scan (1.6 to 2.6 degrees), so that one is not settled.
+
+**The change.** `ohs.calib.laser_planes` now counts, for each fitted laser, the views with under half their points on
+the fitted sheet (`views_off`, `views_off_share`; every view the fit used, also those with under 30 points) and, from
+three such views up, fits those views' points on their own (`second_sheet`: how many of them lie on it, its turn in
+degrees). `fit_checks` adds `views_disagree` when at least 2 views are off and they are a fifth or more of the laser's
+views. The sheet itself is fitted exactly as before. In the step's result (`ohs.server.calib_results`) such a laser
+makes the grade poor, never good or usable; the advice names the laser and the views, says "did not stay on one sheet
+... turned X degrees" only when at least 3 off views all lie on one second sheet turned 0.5 degrees or more, and
+otherwise "the views do not agree on where its sheet is". The advice to drop the views that did not fit is left out
+for such a laser (dropping one group would make the step look good on whichever sheet is left) and "Start over" is
+offered. A poor step is still saved only through "Save anyway", as before.
+
+**The seven saved Lasers recordings, through the step's own functions** (every stored sheet is reproduced exactly,
+0.0000 degrees, before and after the change):
+
+| recording | laser: views, share of views off | what the scans show | grade before | grade after |
+|---|---|---|---|---|
+| 12-13 21:45 | all four 0 | no scan to judge | poor (a sheet that cannot measure) | poor |
+| 12-13 21:56 | all four 0 | no scan to judge | usable | usable |
+| 12-14 18:43 | vertical 7 views, 0.857; the others 0 | vertical 2.5 degrees off; both horizontals right | poor (a sheet that cannot measure) | poor, now also names vertical |
+| 12-15 10:13 | second horizontal 11 views, 0.091 (one view 21 degrees off) | no scan to judge | poor | poor (the one view is a check, as before) |
+| 12-16 15:59 | second horizontal 14 views, 0.143 (2 views, 0.71 degrees) | all four right (0.14 degrees or better) | usable | usable |
+| 12-17 23:22 | horizontal 9 views, 0.111; the others 0 | no scan to judge | usable | usable |
+| 12-17 23:46 | second horizontal 13 views, 0.308 (4 views, 3.0 degrees) | second horizontal 3.8 degrees off; the others right | usable | **poor**, names second horizontal |
+
+**Limits.**
+
+- The fifth rests on 11 sheets that a scan could judge: two wrong ones (0.308 and 0.857 of their views off) and nine
+  right ones (0.143 at most). With 9 views or fewer two off views already reach it, so an honest laser with two noisy
+  views out of nine reads poor and the step is done again.
+- A single stray view never counts, whatever the number of views (an independent review found that the first form of
+  the rule, the share alone, made a right sheet with 4 or 5 views and one stray view poor; the count of two settles it).
+- A sheet graded weak for its short lever gets no check at all, as before.
+- After a calibration is saved through "Save anyway", Setup's checklist shows the Lasers step as done without its
+  grade. Not changed here.
+- Guard: `tests/test_laser_views_disagree.py` (15 tests; on the engine before the change the main one fails with the
+  grade "usable").
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

@@ -438,6 +438,57 @@ def _sheet_words(name: str, sheet: dict) -> str | None:
     return None
 
 
+def _view_numbers(report: dict, observations: Sequence[int]) -> list[int]:
+    """The views (numbered from 1, as the app shows them) of a laser fit's observation indices: each observation is a
+    frame with the board (``per_frame``), whose ``view`` says which view it belongs to; a frame without one (all
+    lasers on) is the view itself, keyed by its ``index`` as ``_laser_per_view`` keys it; without the frames the
+    observations are numbered in the order the fit took them."""
+    rows = [r for r in report.get("per_frame") or [] if r.get("board")]
+    out = []
+    for i in observations:
+        i = int(i)
+        row = rows[i] if 0 <= i < len(rows) else {}
+        v = row.get("view") if row.get("view") is not None else row.get("index")
+        out.append((int(v) if v is not None else i) + 1)
+    return sorted(set(out))
+
+
+def _and(items: Sequence[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _turned(e: dict) -> float | None:
+    """lstep: the turn (deg) of the one sheet all of a laser's off views lie on (``second_sheet``), when the data shows
+    one: at least SECOND_SHEET_MIN_VIEWS views, all on it, turned SECOND_SHEET_TURN_DEG or more; else None."""
+    from ohs.calib.laser_planes import SECOND_SHEET_MIN_VIEWS, SECOND_SHEET_TURN_DEG  # noqa: PLC0415
+
+    s2 = e.get("second_sheet") or {}
+    turn = _num(s2.get("turn_deg"))
+    of = int(s2.get("of") or 0)
+    if turn is None or of < SECOND_SHEET_MIN_VIEWS or int(s2.get("views") or 0) != of or turn < SECOND_SHEET_TURN_DEG:
+        return None
+    return turn
+
+
+def _disagree_words(name: str, e: dict, report: dict) -> str:
+    """lstep: the advice for a laser whose views disagree about its sheet (``ohs.calib.laser_planes``
+    ``views_disagree``): which laser and which views; "turned" and by how much only when the off views all lie on one
+    other sheet (:func:`_turned`); no cause is named."""
+    label = _label(name)
+    views = _view_numbers(report, e.get("views_off") or [])
+    seen = f"view{'s' if len(views) != 1 else ''} {_and([str(v) for v in views])}"
+    k = max(len(e.get("per_observation") or []) - len(e.get("views_off") or []), 0)
+    other = f"the other {k} views share" if k > 1 else "the other view shares" if k == 1 else "the fit kept"
+    turn = _turned(e)
+    if turn is not None:
+        return (f"The {label} laser's line did not stay on one sheet between views: in {seen} it lies on a sheet "
+                f"turned {turn:.1f}° against the one {other}. These views cannot tell which sheet is right, so the "
+                f"{label} laser is not calibrated well. Do the Lasers step again.")
+    return (f"The {label} laser's views do not agree on where its sheet is: in {seen} most of its points lie off the "
+            f"sheet {other}. These views cannot tell which is right, so the {label} laser is not calibrated well. Do "
+            "the Lasers step again.")
+
+
 def _planes_list(names: Sequence[str], planes: dict, report: dict) -> list[dict]:
     """``CalibResult.planes``: one row per configured laser."""
     lasers = report.get("lasers") or {}
@@ -533,7 +584,9 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
     cannot = [n for n in fitted if (_sheet(lasers.get(n) or {}) or {}).get("measures") == "cannot"]
     weak = [n for n in fitted if (_sheet(lasers.get(n) or {}) or {}).get("measures") == "weak"]
     check = [n for n in fitted if ((lasers.get(n) or {}).get("check") or {}).get("recommended")]
-    if cannot:
+    # lstep: views that disagree about a laser's sheet cannot tell which sheet is right: never good or usable
+    disagree = [n for n in check if "views_disagree" in (((lasers.get(n) or {}).get("check") or {}).get("why") or [])]
+    if cannot or disagree:
         grade = "poor"
     elif both and not fallback and worst < 0.05 and n_obs >= 5:  # two near, two far, one between
         grade = "excellent"
@@ -548,6 +601,9 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
     for n in weak:
         adv.append(advice(_sheet_words(n, _sheet(lasers[n])) or "", None))
     for n in check:
+        if n in disagree:
+            adv.append(advice(_disagree_words(n, lasers[n], report), "start_over"))
+            continue
         others = [r for r in (_num((lasers.get(m) or {}).get("rms_mm")) for m in fitted if m != n) if r is not None]
         adv.append(advice(_check_words(n, lasers[n], others) or "", None))
     if check and grade in ("excellent", "good"):
@@ -567,7 +623,7 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
         adv.append(advice("Add views near (about 200 mm, 8 in) and far (about 420 mm, 16 in), two at each end at "
                           "different tilts.", "add_views"))
     bad = sum(v["bad"] for v in per_view)
-    if bad:
+    if bad and not disagree:  # dropping the views of one sheet would only hide that the line did not stay on one
         adv.append(advice(f"Drop the {bad} view{'s' if bad != 1 else ''} that did not fit and calibrate again.",
                           "remove_bad_views"))
     if worst >= 0.3 and worst != float("inf"):
@@ -594,6 +650,8 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
             verdict = (f"The {who} laser{'s' if many else ''} cannot measure depth as {'they are' if many else 'it is'} "
                        f"set up, so scans get no points from {'them' if many else 'it'}. The advice below says what "
                        "to change.")
+        elif disagree and both:
+            verdict = ""
         elif not both:
             if two:
                 verdict = (f"Only the {_label(fitted[0])} laser could be calibrated; the {_label(missing[0])} line was "
@@ -604,12 +662,34 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
                            f"line{'s were' if len(missing) > 1 else ' was'} not found often enough.")
         else:
             verdict = f"The laser points scatter around the lines ({fit} median): the laser points would be inaccurate."
+        if disagree:  # said with whatever else made the step poor (a sheet that cannot measure, a missing line)
+            verdict = (verdict + " " + _disagree_verdict(disagree, lasers)).strip()
     r = _result("lasers", grade, headline, verdict, metrics, adv, per_view, truth)
     r["planes"] = _planes_list(names, planes, report)
     notes = [_renamed_words(fam) for fam, f in (report.get("families") or {}).items() if _wired_other_way(f or {}, turned)]
     if notes:  # information, not advice: the planes are right either way
         r["notes"] = notes
     return r
+
+
+def _disagree_verdict(names: Sequence[str], lasers: dict) -> str:
+    """lstep: the verdict's sentences for the lasers whose views disagree about their sheet: "did not stay on one
+    sheet" for those whose off views lie on one turned sheet (:func:`_turned`), "views do not agree" for the rest."""
+    turned = [n for n in names if _turned(lasers.get(n) or {}) is not None]
+    other = [n for n in names if n not in turned]
+    out = []
+    if turned:
+        many = len(turned) > 1
+        whose = "lasers' lines" if many else "laser's line"
+        out.append(f"The {' and the '.join(_label(n) for n in turned)} {whose} did not stay on one sheet between views, "
+                   f"so {'they are' if many else 'it is'} not calibrated well.")
+    if other:
+        many = len(other) > 1
+        whose = "lasers' views" if many else "laser's views"
+        where = "their sheets are" if many else "its sheet is"
+        out.append(f"The {' and the '.join(_label(n) for n in other)} {whose} do not agree on where {where}, so "
+                   f"{'they are' if many else 'it is'} not calibrated well.")
+    return " ".join(out) + " The advice below says which views."
 
 
 def _renamed_words(fam: str) -> str:
