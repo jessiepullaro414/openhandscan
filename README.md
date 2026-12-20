@@ -1,11 +1,81 @@
-# OpenHandScan: handheld 3D scanner (markerless + marker modes)
+# OpenHandScan
 
-An open-source handheld scanner built from off-the-shelf parts and a 3D-printed housing.
-It's designed for automotive work: scanning parts, panels and interiors, and living in a car.
+An open-source handheld 3D scanner for car parts that you can build at home: off-the-shelf electronics, a 3D-printed housing and a desktop app that turns what the scanner sees into a mesh you can measure, print or take into CAD. Everything is under the MIT license: the hardware design, the firmware, the software and the docs.
 
-**Using the app:** the illustrated [user guide](docs/guide/README.md) covers setup, scanning, making and cleaning a mesh, measuring, and putting scans together.
+<p>
+<img src="docs/images/scanner-lit.jpg" width="49%" alt="The white 3D-printed scanner lying on its calibration board with its four red line lasers and the projector switched on">
+<img src="docs/images/scanner-off.jpg" width="49%" alt="The same scanner with the lasers off: two camera lenses in the middle and four laser holders around them">
+</p>
+
+*The first unit, printed in ASA: two cameras in the middle, four line lasers around them, a projector at the top and a trigger on the grip.*
+
+> **Status, December 2026: a work in progress.** The first unit is built and scans real parts. The scans below are what it does today, gaps included. See [Where it stands](#where-it-stands).
+
+## What you get
+
+- **A scanner you can build** for roughly $230–300 in parts plus filament: a parts list with links ([PARTS.md](PARTS.md)), print-ready STLs, a wiring drawing and a step-by-step build guide ([docs/BUILD.md](docs/BUILD.md)).
+- **No stickers needed.** The scanner follows the part by its shape. Printed marker stickers are an option for large smooth panels such as a door or a hood.
+- **OpenHandScan Studio**, the desktop app: calibrate the scanner, watch the scan grow live, make the mesh, clean it, measure on it, compare it with a CAD model, put several scans together, and export STL, PLY, STEP of fitted shapes, or sections as DXF and SVG.
+- **Runs on what you have.** It uses a graphics card from NVIDIA, AMD or Intel when there is one and the processor when there is not.
+- **Try it without hardware.** The app has a simulator, so you can go through a whole scan before you build anything.
+
+The illustrated [user guide](docs/guide/README.md) covers the app page by page.
+
+## Real scans
+
+<p>
+<img src="docs/images/manifold-part.jpg" width="49%" alt="An aluminium intake manifold with four throttle bodies on a shop towel">
+<img src="docs/images/manifold-scan.jpg" width="49%" alt="The finished scan of the intake manifold on screen in Studio">
+</p>
+
+*An intake manifold with four throttle bodies, and its scan in Studio: 17,841 frames over 5 minutes 14 seconds.*
+
+<p>
+<img src="docs/images/cover-scan-detail.jpg" width="32%" alt="A close-up of an engine front cover scan showing the water pump pulley, a hose neck and cast detail">
+<img src="docs/images/pulley-scan.jpg" width="32%" alt="The pulley on its own after the rest of the scan was removed">
+<img src="docs/images/piston-scan.jpg" width="32%" alt="A shaded render of the scan of two stacked pistons, with gaps where the scanner saw nothing">
+</p>
+
+*An engine front cover with its water pump, the pulley cut out of that scan in the app, and two stacked pistons. Nothing in these is filled in or smoothed for the picture.*
+
+More pictures and the story of the build: [Building OpenHandScan, and its first real scans](https://www.jessiescars.com/research/openhandscan-first-scans).
+
+## The app
+
+<p>
+<img src="docs/guide/images/scanning-live-view.png" width="49%" alt="Studio during a live scan: the model growing in green, the scanner's position, the camera picture and the distance gauge">
+<img src="docs/guide/images/measuring-distance.png" width="49%" alt="Studio's result viewer with two distances measured on a scan">
+</p>
+
+*Scanning live and measuring on the result (both on the built-in simulator).*
+
+To install and start it (Python 3.10 or newer; details and Linux in [software/README.md](software/README.md)):
+
+```powershell
+py -3.13 -m venv C:\venvs\ohs
+C:\venvs\ohs\Scripts\Activate.ps1
+cd <repository>\software
+pip install -e .[fusion]
+ohs app
+```
+
+## Where it stands
+
+- **Built and scanning.** The first unit has scanned real engine parts on a bench; the pictures above are from it.
+- **Size:** on a stack of two pistons the scanned height agrees with the measured one (about 145 mm), while the upper piston's skirt reads 82.0 mm across against 83.5 mm with calipers: round surfaces come out about 0.7 mm small on each side. That is the main accuracy fault being worked on.
+- **Tracking on bare metal:** without stickers the scanner can still lose its place on shiny or plain surfaces, and getting back after that is being improved now.
+- **Projector:** the LED dot projector of the first build is too dim at scanning distance; [docs/BUILD.md](docs/BUILD.md#brighter-led-projector) has a brighter version.
+- **Checked on a simulator first:** every change to the processing is measured on simulated scans with a known true shape and then on recorded real scans. [software/VALIDATION.md](software/VALIDATION.md) has the numbers (long and technical).
+
+Questions, ideas and bug reports are welcome in the issues.
+
+---
+
+# Building one
 
 ![front](renders/front_led.png)
+
+*The design in CAD (two-laser version). Every dimension is a setting in one OpenSCAD file.*
 
 ## How it works
 
@@ -152,7 +222,7 @@ The standard build has two line lasers. This variant has four: it adds a second 
 
 What the compact head costs: a laser point is where a camera's ray meets the laser's sheet of light, and it is the more exact the farther the sheet runs from the camera that measures it. Moving the vertical lasers 20 mm in shortens that distance: their points are about 6-20 % noisier. The second horizontal laser sits 56 mm above the cameras and points 21 degrees down, more steeply than the top one, so its line always lies below the top line (39 mm apart at 150 mm, 48 mm at 250 mm, 66 mm at 450 mm; the two never meet in front of the scanner) and falls in the lower half of the picture, on the near surfaces. Its sheet runs closer to the cameras than the wide head's low laser does, so its points are about 1.3-1.4 times as noisy (on the simulator, median 0.29-0.32 mm against 0.21-0.26 mm at 640 x 400), with somewhat more of them. A laser on top aimed 5 degrees up, the mirror image of the low one, was tried first and gave a quarter of the points: its line lay high in the picture, on far surfaces. Choose the compact head for a smaller, lighter scanner with nothing hanging beside the grip; choose the wide one for the best accuracy. The app and the calibration need no setting for the layout: the calibration measures where each laser's sheet is.
 
-**Software.** The app and the engine work with four lasers. Before the laser calibration, open **Settings → Line lasers** in the app and choose **Four** (or set `[lasers] lines` in the config file, see [software/README.md](software/README.md)). The calibration then finds one plane for each of the four lasers, and scans use all four. With each laser on its own Pico pin (below; firmware 1.2.0 or later) the calibration lights the lasers one at a time for each view, and **Settings → Line lasers** gives each laser its own brightness. This is tested on the simulator only and has not run on a real scanner yet: [software/VALIDATION.md](software/VALIDATION.md), "Four line lasers", has the numbers and the limits.
+**Software.** The app and the engine work with four lasers. Before the laser calibration, open **Settings → Line lasers** in the app and choose **Four** (or set `[lasers] lines` in the config file, see [software/README.md](software/README.md)). The calibration then finds one plane for each of the four lasers, and scans use all four. With each laser on its own Pico pin (below; firmware 1.2.0 or later) the calibration lights the lasers one at a time for each view, and **Settings → Line lasers** gives each laser its own brightness. The first real unit is a four-laser build and scans with all four; the accuracy numbers so far are from the simulator: [software/VALIDATION.md](software/VALIDATION.md), "Four line lasers", has the numbers and the limits.
 
 The housing has been printed in ASA and dry-fitted (2026-11-16, see [docs/BUILD.md](docs/BUILD.md)). This variant's two extra laser blocks have not been confirmed on a print yet: their fit is as designed, not as tried. The compact head has not been printed at all.
 
