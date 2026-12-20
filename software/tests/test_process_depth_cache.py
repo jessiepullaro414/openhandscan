@@ -107,6 +107,31 @@ def test_a_changed_byte_is_a_miss(tmp_path):
     c.remove()
 
 
+def test_a_kept_near_check_comes_back_the_same(tmp_path):
+    """The near checks kept beside the depth: the same numbers for the next pass (another object on the folder), the
+    first one kept wins, a damaged file only means they are made again."""
+    from ohs.app.process import DepthCache
+
+    c = DepthCache(tmp_path / "dc")
+    assert c.get_near("a") is None
+    c.put_near("a", 0.1 + 0.2, 1 / 3, None)
+    c.put_near("b", 0.25, 0.0625, 0.7)
+    c.put_near("a", 9.0, 9.0, 9.0)
+    assert c.get_near("a") == (0.1 + 0.2, 1 / 3, None)
+    c.flush()
+    c.close()
+    c2 = DepthCache(tmp_path / "dc")
+    assert c2.get_near("a") == (0.1 + 0.2, 1 / 3, None) and c2.get_near("b") == (0.25, 0.0625, 0.7)
+    assert c2.get_near("c") is None
+    st = c2.stats()
+    assert st["near_kept"] == 2 and st["near_hits"] == 2
+    c2.close()
+    (tmp_path / "dc" / "near.json").write_text("{not json", encoding="utf-8")
+    c3 = DepthCache(tmp_path / "dc")
+    assert c3.get_near("a") is None
+    c3.remove()
+
+
 def test_a_full_disk_keeps_nothing_and_fails_nothing(tmp_path):
     from ohs.app.process import DepthCache
 
@@ -208,6 +233,8 @@ def test_the_later_pass_reads_the_kept_depth_and_gives_the_same_files(rec, tmp_p
     assert q1["depth_cache"]["kept"] == len(poses) and q1["depth_cache"]["hits"] == 0
     q2 = process_recording(rec, tmp_path / "b2", params=p, poses=poses)
     assert q2["depth_cache"]["hits"] == len(poses) and q2["depth_cache"]["misses"] == 0
+    if q1["depth_cache"]["near_kept"]:  # with the near search: its checks are read by the later pass too
+        assert q2["depth_cache"]["near_hits"] == len(poses)
     assert _files(tmp_path / "b2") == _files(tmp_path / "a2"), "the pass that reads the cache changed its files"
     assert dc.is_dir() and not _writer_threads()  # kept for the next pass; the writer ends with each pass
 

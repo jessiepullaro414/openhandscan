@@ -362,7 +362,7 @@ from ohs.types import ImuSample, LaserPlane, ScannerCalibration, StereoFrame, Tr
 from ohs.vision.depth import SIGMA_MODELS, DepthEstimator, DepthParams
 from ohs.vision.laser import (LEVER_CANNOT_MM, LaserLines, LaserParams, compiled_link_rows, extract_laser_lines,
                               is_line_name, laser_points, lines_per_family, measuring_planes, native, LEFT_OUT_COUNTS)
-from ohs.vision.near_depth import NEAR_VERSION, NearDepth, near_limit_mm
+from ohs.vision.near_depth import NEAR_VERSION, NearCheck, NearDepth, near_limit_mm
 from ohs.vision.rectify import Rectifier
 
 __all__ = [
@@ -1339,6 +1339,30 @@ class FramePipeline:
             return est.compute_with_sigma(left_r, right_r)
         return est.compute(left_r, right_r), None
 
+    def _near_check(self, left_r: np.ndarray, right_r: np.ndarray, frame: Any, frame_digest: bytes | None) -> Any:
+        """A frame's near check with the switch's memory as it is now. With the depth kept between passes
+        (``frame_digest``: the frame's, None without) the check an earlier pass made of the same pictures is read
+        instead of made again, and a check made here is kept: what it measures (share, picture, agree) depends on the
+        pictures, the rectification and the near search's limits only; the switch is taken from the memory each time."""
+        cache = self.depth_cache
+        if cache is None or frame_digest is None:
+            return self.near.check(left_r, right_r, self._near_on)
+        t0 = time.perf_counter()
+        self._depth_settings_digest()  # makes the rectification and calibration's digest
+        near = self.near
+        h = hashlib.blake2b(digest_size=20)
+        h.update(f"near{NEAR_VERSION}:{int(frame.index)}:".encode())
+        h.update(frame_digest)
+        h.update(self._calib_digest)
+        h.update(repr((near.W, near.H, near.fB, near.cut, near.z_min, near.far)).encode())
+        key = h.hexdigest()
+        got = cache.get_near(key)
+        if got is not None:
+            return NearCheck(got[0], got[1], NearDepth.wanted(got[0], got[1], self._near_on), _ms(t0), got[2])
+        nc = near.check(left_r, right_r, self._near_on)
+        cache.put_near(key, nc.share, nc.picture, nc.agree)
+        return nc
+
     def _estimator_for(self, nc: Any) -> DepthEstimator:
         """The matcher for a frame whose near check is ``nc``: the near search when it is switched on and can be had,
         else the ordinary one."""
@@ -1580,6 +1604,8 @@ class FramePipeline:
 
         depth = sigma = seen = None
         cache_key = kept = kept_put = None
+        cache = self.depth_cache
+        frame_digest = _frame_digest(frame) if cache is not None and self.depth_estimator is not None else None
         near_wide: bool | None = None  # this frame searched down to the near limit (None: no near search)
         if self.depth_estimator is not None:
             nc = None
@@ -1588,7 +1614,7 @@ class FramePipeline:
                     # since then has cleared it), so that the frame switches as in its own turn
                     nc = replace(mine_near, on=NearDepth.wanted(mine_near.share, mine_near.picture, self._near_on))
                 else:
-                    nc = self.near.check(left_r, right_r, self._near_on)
+                    nc = self._near_check(left_r, right_r, frame, frame_digest)
                 tim["near_check"] = nc.ms  # with a depth begun ahead it was paid while the frame before was tracked
                 self._near_on = nc.on
                 self._near_frames[0] += 1
@@ -1599,9 +1625,8 @@ class FramePipeline:
                 mine_est.drop()
                 mine = None
             t0 = time.perf_counter()
-            cache = self.depth_cache
             if cache is not None and mine is None:  # the depth kept by an earlier pass (module docstring)
-                frame_digest, settings = _frame_digest(frame), self._depth_settings_digest(wide=want_wide)
+                settings = self._depth_settings_digest(wide=want_wide)
                 cache_key = _cache_key(int(frame.index), frame_digest, settings)
                 kept = cache.get(cache_key, int(frame.index))
             if kept is not None:

@@ -231,6 +231,9 @@ DEPTH_CACHE_QUEUE = 8
 #: how long the end of a pass waits for the writer (flush, close): a write stuck longer (a network drive, a file held
 #: by a virus scanner) is left to its daemon thread; what it did not write is simply matched again
 DEPTH_CACHE_WAIT_S = 15.0
+#: the near checks kept beside the depth (DepthCache.put_near): the file's name and the version of what it holds
+_DC_NEAR = "near.json"
+_DC_NEAR_VERSION = 1
 
 
 class DepthCache:
@@ -242,7 +245,9 @@ class DepthCache:
     hands the arrays to one writer thread (``ohs-depth-cache``) and never waits; ``get`` reads a frame's file (or one still waiting for the writer). Whatever goes wrong (no room: less than
     ``reserve_bytes`` free; a write or read that fails; a damaged file) only means the depth is matched again: a pass
     never fails for it. :meth:`flush` waits for the writer, :meth:`close` ends it (the files stay for the next pass),
-    :meth:`remove` ends it and deletes the folder; the waits are bounded (``DEPTH_CACHE_WAIT_S``). The constructor
+    :meth:`remove` ends it and deletes the folder; the waits are bounded (``DEPTH_CACHE_WAIT_S``). Beside the depth it
+    keeps each frame's near check (:meth:`put_near`, ``near.json``), which a later pass would else make again from the
+    same pictures. The constructor
     raises OSError when the folder cannot be made (process_recording then runs without the cache)."""
 
     def __init__(self, folder: str | Path, reserve_bytes: int = DEPTH_CACHE_RESERVE_BYTES) -> None:
@@ -264,6 +269,15 @@ class DepthCache:
         self._n = Counter()
         self._bytes = 0
         self._write_s = self._read_s = 0.0
+        # the near checks kept beside the depth (put_near): key -> [share, picture, agree], one small file
+        self._near: dict[str, list] = {}
+        self._near_dirty = False
+        try:
+            got = json.loads((self.folder / _DC_NEAR).read_text(encoding="utf-8"))
+            if isinstance(got, dict) and got.get("version") == _DC_NEAR_VERSION and isinstance(got.get("near"), dict):
+                self._near = {str(k): list(v) for k, v in got["near"].items() if isinstance(v, list) and len(v) == 3}
+        except (OSError, ValueError):  # none yet, or damaged: the checks are made again
+            pass
 
     def _path(self, key: str, index: int) -> Path:
         return self.folder / f"{int(index):08d}-{key}.depth"
@@ -320,8 +334,44 @@ class DepthCache:
                 self._waiting.pop(key, None)
             self._n["skipped_busy"] += 1
 
+    def put_near(self, key: str, share: float, picture: float, agree: float | None) -> None:
+        """Keep a frame's near check (``ohs.vision.near_depth.NearCheck`` without its switch, which depends on the
+        frames before) under ``key`` (``FramePipeline._near_key``): written with :meth:`flush` and :meth:`close`."""
+        if key not in self._near:
+            self._near[key] = [float(share), float(picture), None if agree is None else float(agree)]
+            self._near_dirty = True
+
+    def get_near(self, key: str) -> tuple[float, float, float | None] | None:
+        """``(share, picture, agree)`` kept under ``key``, or None."""
+        got = self._near.get(key)
+        if got is None:
+            return None
+        try:
+            out = (float(got[0]), float(got[1]), None if got[2] is None else float(got[2]))
+        except (TypeError, ValueError):
+            return None
+        self._n["near_hits"] += 1
+        return out
+
+    def _write_near(self) -> None:
+        if not self._near_dirty:
+            return
+        p = self.folder / _DC_NEAR
+        tmp = p.with_name(f"{p.name}.{self._tmp_tag}.tmp")
+        try:  # floats go through repr: they come back the same
+            tmp.write_text(json.dumps({"version": _DC_NEAR_VERSION, "near": self._near}), encoding="utf-8")
+            tmp.replace(p)
+            self._near_dirty = False
+        except OSError as e:  # not kept: the checks are made again
+            log.warning("the near checks could not be kept (%s): a later pass makes them again", e)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
     def flush(self, timeout: float = DEPTH_CACHE_WAIT_S) -> bool:
         """Wait until every frame handed over is written (or given up), at most ``timeout`` s; False: not all were."""
+        self._write_near()
         if self._thread is None:
             return True
         done = self._q.all_tasks_done
@@ -337,6 +387,7 @@ class DepthCache:
         thread, logged); the files stay. False: the writer did not end in time."""
         import queue  # noqa: PLC0415
 
+        self._write_near()
         th, self._thread = self._thread, None
         if th is None:
             return True
@@ -366,7 +417,8 @@ class DepthCache:
                 "skipped_space": int(self._n["skipped_space"]), "skipped_busy": int(self._n["skipped_busy"]),
                 "write_errors": int(self._n["write_errors"]), "damaged": int(self._n["damaged"]),
                 "mb_written": round(self._bytes / 2 ** 20, 1), "write_s": round(self._write_s, 2),
-                "read_s": round(self._read_s, 2)}
+                "read_s": round(self._read_s, 2),
+                "near_kept": len(self._near), "near_hits": int(self._n["near_hits"])}
 
     # ------------------------------------------------------------------ the writer thread
     def _run(self) -> None:
