@@ -109,9 +109,9 @@ def test_owner_range_sets_up_on_a_256_work_item_gpu():
     m = GpuStereoMatcher(dev, K, OWNER_B, DepthParams(), 136, 304)
     m._setup(800, 1280)
     opts = dev.builds[-1]
-    assert (_opt(opts, "ND"), _opt(opts, "NV"), _opt(opts, "NHR")) == (304, 13, 2)
+    assert (_opt(opts, "ND"), _opt(opts, "NV"), _opt(opts, "NHR")) == (304, 13, 1)  # one row: a team over 16
     ls = _local_sizes(m)
-    assert ls["sgm_vertical"] == (19, 13) and ls["sgm_horizontal"] == (19, 2)
+    assert ls["sgm_vertical"] == (19, 13) and ls["sgm_horizontal"] == (19, 1)
     assert m._calls[2][2] == (19, 99 * 13)  # vertical global size: whole groups covering 1280 columns
 
 
@@ -134,7 +134,22 @@ def test_a_kernel_limit_below_the_device_limit_takes_fewer_lines():
     dev = _fake_device(1024, {"sgm_vertical": 256})
     m = GpuStereoMatcher(dev, np.diag([OWNER_F, OWNER_F, 1.0]), OWNER_B, DepthParams(), 136, 304)
     m._setup(800, 1280)
-    assert [(_opt(o, "NV"), _opt(o, "NHR")) for o in dev.builds] == [(16, 2), (13, 2)]
+    assert [(_opt(o, "NV"), _opt(o, "NHR")) for o in dev.builds] == [(16, 1), (13, 1)]
+
+
+@pytest.mark.parametrize("nd, rows", [(160, 2), (208, 2), (256, 2), (272, 1), (304, 1), (496, 1)])
+def test_a_wide_range_takes_one_row_per_group_in_the_horizontal_kernel(nd, rows):
+    """More than 256 disparities (a team over 16 work-items): one row per group, faster on the Radeon 680M
+    (GpuTuning.lines_h_wide); up to 256 today's two. The tuning can ask for two again."""
+    def built(tuning=None):
+        dev = _fake_device(1024)
+        m = GpuStereoMatcher(dev, np.diag([OWNER_F, OWNER_F, 1.0]), OWNER_B, DepthParams(), 100, nd, tuning=tuning)
+        m._setup(800, 1280)
+        return _opt(dev.builds[-1], "NHR"), _local_sizes(m)["sgm_horizontal"]
+
+    assert built() == (rows, (nd // 16, rows))
+    assert built(GpuTuning(lines_h_wide=2)) == (2, (nd // 16, 2))
+    assert built(GpuTuning(lines_h=1)) == (1, (nd // 16, 1))
 
 
 def test_a_gpu_below_256_work_items_still_goes_to_the_cpu():
