@@ -11926,6 +11926,61 @@ new bar refused after a short and after a 6 s loss; a share under the bar taken 
 compared after the long loss too), seen failing on the code before; the stand-aside itself stays tested with the limit
 set by hand.
 
+## A position search for a live re-lock: measured, not adopted (2026-12-20)
+
+What was tried: after a loss the gyro still knows which way the scanner points (median 0.2 to 0.9 degrees off after 0.5
+to 8 s on scan 10) but the start position is off by a median of 31 to 233 mm, so most re-locks start too far away. The
+search puts the model's points into six occupancy grids by the direction of their normal (8 mm voxels), does the same
+for the picture turned by the gyro's rotation, and takes the best camera positions within 500 mm of the prediction from
+one FFT correlation as extra starts ("search_1" and so on). Each goes through the same gates, free-space bar and
+comparison as today's starts. It was built and reviewed outside the repository (`relock9`, not in the repository) and
+is **not in the code**: it did not meet "better or same everywhere".
+
+**The test bed** (the one of the section above: 674 forced losses of 0.5 to 8 s on scan 10, one try at the first lost
+picture, wrong = more than 10 mm from Make mesh's path), graphics-card model:
+
+| | back at the right place | accepted at a wrong place |
+|---|---|---|
+| today's starts | 248 (37 %) | 15 |
+| search, 3 places | 537 (80 %) | 19 |
+| search, 6 places | 564 (84 %) | 13 |
+
+On the processor model: today 34 % right and 32 wrong, 3 places 87 % and 18. Of the 19 wrong landings with 3 places 16
+lie 181 to 195 mm from the right place and one 276 mm: scan 10's part looks alike again every 92 mm or so along its
+length (two and three repeats), and a start put on the look-alike fits. Replaying other picking rules on the recorded landings
+(lowest free-space share kept, any second landing elsewhere refuses, smaller "equal" margin) did not lower the wrong
+ones; only a tighter free-space bar for search landings did (1.5 %: 6 wrong with 3 places, 79 % right), and that bar is
+fitted to these same trials.
+
+**At live speed** (whole scan 10 replayed on the graphics card, search tried on every 3rd lost picture, one run per
+arm; pictures 60197 to 60912 left out because Make mesh's own path is in doubt there):
+
+| | pictures lost | pictures more than 10 mm off |
+|---|---|---|
+| today's starts | 8 of 1123 (0.7 %) | 0 |
+| search, 3 places | 86 of 1014 (8.5 %) | 92 |
+| search, 6 places | 32 of 1026 (3.1 %) | 146 |
+
+What the runs show, and what they do not:
+
+- Today's tracker is seldom lost at live speed on this PC and is back within 1 to 3 pictures, so the search has little
+  to gain here. The losses the test bed forces (up to 8 s) are the slow-PC case.
+- With 3 places the first re-lock through the search (picture 53373) landed 93 mm off, one repeat of the part, with
+  fitness 0.71, 3808 inliers and 0.93 mm residual: better numbers than most right re-locks, so no gate on those numbers
+  can refuse it. It stayed there 5.6 s; later that run was lost for 19.8 s.
+- With 6 places the eight re-locks through the search before the left-out stretch were all right, and one of them
+  put a run that was one repeat off back on the path. That run's pictures off the path come from the tracker sliding
+  one repeat while it was tracking: once at 22 s, before any loss and so before the search had run at all, and once
+  within 1.1 s after a right re-lock. A slide like that is run-to-run spread of today's tracker on this part; one run
+  per arm cannot separate it from the search's effect.
+- Not measured: the replay slowed by 150 ms a picture, where today's tracker loses nearly everything after its first
+  loss (99.5 % of the time in the one run made). That is the case the search was meant for. The runs stopped when a
+  graphics-driver time-out report was found (made at 00:55, with no graphics job of this work running).
+
+Limits: one scan, one part with a repeating shape; simulated losses on the bed; one live run per arm. What would have
+to hold before it comes back: a way to tell the right place from a look-alike one repeat away (the evidence numbers
+cannot), shown on the slowed replay and on a second scan.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
