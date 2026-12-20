@@ -11973,9 +11973,23 @@ What the runs show, and what they do not:
   one repeat while it was tracking: once at 22 s, before any loss and so before the search had run at all, and once
   within 1.1 s after a right re-lock. A slide like that is run-to-run spread of today's tracker on this part; one run
   per arm cannot separate it from the search's effect.
-- Not measured: the replay slowed by 150 ms a picture, where today's tracker loses nearly everything after its first
-  loss (99.5 % of the time in the one run made). That is the case the search was meant for. The runs stopped when a
-  graphics-driver time-out report was found (made at 00:55, with no graphics job of this work running).
+- The slowed replay on the graphics card (150 ms added to every picture), where today's tracker loses nearly
+  everything after its first loss (99.5 % of the time in the one run made), was not run with the search: the runs
+  stopped when a graphics-driver time-out report was found (made at 00:55, with no graphics job of this work running).
+
+**The slow-PC case on the processor path** (first minute of scan 10, 150 ms added to every picture, two runs per arm
+in turn). This is the case the search was meant for:
+
+| | time lost | re-locks at a wrong place | followed pictures more than 10 mm off |
+|---|---|---|---|
+| today's starts | 31.5 % and 98.2 % (85.5 % and 86.4 % in two runs of 2026-12-18) | 1 and 0 | 8 and 0 |
+| search, 3 places | 16.7 % and 66.1 % | 1 and 2 | 6 and 42 |
+| search, 6 places | 11.3 % and 16.3 % | 0 and 1 | 0 and 36 |
+
+The search does what it was built for here: with 6 places the scanner is followed for most of the minute in both runs,
+where today's tracker gave up for most of it in three runs of four. But three of the four search runs took a look-alike
+place 89 to 183 mm off (as today's tracker did once in two), and what is followed from there is shown and fused at the
+wrong place. More followed, and more of it wrong: not "better or same", so it stays out.
 
 Limits: one scan, one part with a repeating shape; simulated losses on the bed; one live run per arm. What would have
 to hold before it comes back: a way to tell the right place from a look-alike one repeat away (the evidence numbers
