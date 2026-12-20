@@ -941,7 +941,9 @@ class GpuTuning:
     # 97.7 / 104.6 / 108.8 / 125.0 / 156.1 ms with one row against 102.9 / 112.2 / 114.9 / 131.4 / 164.9 ms with two
     # (288 / 304 / 336 / 400 / 496 disparities), at 640x400 with 304 disparities 31.3 against 32.7 ms; up to 256
     # disparities two rows are faster (1280x800: 82.2 against 87.4 ms at 256, 70.1 against 77.7 at 192; 640x400:
-    # 19.8 against 23.1 at 160). Not measured on another graphics card.
+    # 19.8 against 23.1 at 160). On an RTX 3070 Ti Laptop (2026-12-20, 1280x800, the same depth bit for bit) the
+    # gain is small: 30.9 / 36.2 / 36.6 / 41.0 / 41.2 ms with one row against 31.3 / 36.7 / 37.5 / 41.6 / 42.0 ms
+    # with two (288 / 304 / 336 / 400 / 512 disparities), and at 496 one row is slower (46.0 against 45.3 ms).
     lines_h_wide: int = 1
     dpt: int = 16  # disparities per work-item (8 or 16; the disparity count must be a multiple)
 

@@ -21,7 +21,24 @@ size.
 
 Above 256 disparities the horizontal kernel is faster with one row per work-group, below it with two (today's).
 The numbers are in the comment at `GpuTuning.lines_h_wide`. For the owner's range: 104.6 against 112.2 ms (7 %), the
-same depth. Not measured on another card; 272 disparities not measured (256 and 288 were).
+same depth. 272 disparities not measured (256 and 288 were).
+
+On a second card, an RTX 3070 Ti Laptop (2026-12-20, the recording of scan 20261216-161108 at 1280x800, taking turns,
+the same depth bit for bit in every comparison), the gain is 1 to 2.5 % instead of 5 to 7 %:
+
+| Disparities | One row (ms) | Two rows (ms) |
+|---|---|---|
+| 288 | 30.9 | 31.3 |
+| 304 | 36.2 | 36.7 |
+| 336 | 36.6 | 37.5 |
+| 400 | 41.0 | 41.6 |
+| 496 | 46.0 | 45.3 |
+| 512 | 41.2 | 42.0 |
+
+At 496 one row is slower there (1.5 %). Make mesh's ranges on that recording are 304 (the ordinary matcher) and 512
+(the near search's), where one row is not slower. In the tracking pass the difference (about 0.5 ms a frame) is lost
+in the run-to-run spread on that machine; the mesh, the camera path and the laser points are the same with and
+without the change on two recordings. Its tests with the Rust module loaded: 246 passed, 2 skipped.
 
 Other groupings, at 304 disparities: `lines_v` 8 the same as 13, 4 and 2 slower; `lines_h` 4 a little slower than 1,
 8 much slower, 13 does not build; `dpt` 8 slower by a third in every form.
