@@ -101,7 +101,8 @@ On the first real build (2026-12) the projector with the parts above was too dim
   - On Windows it delivers 2560×800 MJPG at about 46–55 fps through DirectShow (its MJPG decoder is the limit), not 60 or 120.
   - Lens options run from 63° to 86°. Choose the ~83–86° "no distortion" version if offered.
 - **Camera IR filter vs 650 nm lasers:**
-  - Reviews say the ELP stereo camera has an IR-cut filter. Common ones cut off around 650 nm, which is right where the lasers are. Expect the laser lines (and the option-A dots) to come through dimmer, and to vary a little as the lasers warm up.
+  - Reviews say the ELP stereo camera has an IR-cut filter. The camera in the first build does not block infrared: infrared light shows clearly in its picture (seen on the built scanner, 2026-12-20; the wavelength was not noted). So on that board no filter dims the 650 nm laser lines. Infrared from sunlight or lamps reaches the sensor too.
+  - Other batches may differ. A common IR-cut filter cuts off around 650 nm, which is right where the lasers are. With one, expect the laser lines (and the option-A dots) to come through dimmer, and to vary a little as the lasers warm up.
   - The simulation shows that losing half the light still works fine (0.13 % vs 0.11 % depth error).
   - If lines look weak in `ohs preview`, raise exposure or gain. Other fixes: use 635–638 nm lasers (fewer US sellers), or remove the IR-cut glass from the lens holders.
   - Option B's 625 nm LED is unaffected.
