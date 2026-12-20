@@ -136,7 +136,12 @@ def test_a_late_step_gives_todays_start_and_is_counted(rec, today):
     from ohs.track.picture_start import PictureStartParams, StepResult
 
     def slow(ref, L, X_pred, have):
-        time.sleep(0.6)  # longer than a frame here, so that the next frames find it still running
+        # far past the wait limit, and still running when the next frame asks: on a PC where a frame takes longer
+        # than the sleep, it goes on until a frame has found it busy (60 s at most, then the test says so)
+        time.sleep(0.6)
+        end = time.monotonic() + 60.0
+        while not pipe.picture_start.counts["not_used"].get("busy", 0) and time.monotonic() < end:
+            time.sleep(0.01)
         return StepResult(X_pred @ make_se3(np.eye(3), np.array([30.0, 0.0, 0.0])), "", "gyro")
 
     pipe, reader = _live_pipe(rec)
