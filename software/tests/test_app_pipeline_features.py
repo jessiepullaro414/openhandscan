@@ -151,6 +151,14 @@ def _sparse(pipe: FramePipeline) -> None:
             return (d,) + tuple(out[1:]) if isinstance(out, tuple) else d
 
         setattr(est, name, wrapped)
+    real_collect = est.collect  # a depth begun ahead (process_recording) comes through collect, in the frame's turn
+
+    def collect(job):
+        out = real_collect(job)
+        d = _depth_for(pipe.n_frames, out[0], "raw")
+        return out if d is None else (d,) + tuple(out[1:])
+
+    est.collect = collect
     real_input = pipe.tracking_input  # the tracking filter may start from the matcher's own map: set too
 
     def tracking_input(depth):
