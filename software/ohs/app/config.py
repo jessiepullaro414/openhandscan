@@ -229,6 +229,9 @@ class ProcessConfig:
     keep_depth: bool = True
     # FEATURE_PLAN X4s: a scan corrects its calibration from its own laser lines before its mesh is made (ohs.calib.selfcal)
     self_calibrate: bool = True
+    # with it, each laser sheet is checked against the scan's own stereo depth beside its line and replaced when that
+    # shows it clearly wrong (ohs.calib.sheetfit)
+    sheet_check: bool = True
 
 
 @dataclass
@@ -848,6 +851,13 @@ _KEY_DOCS = {
         "calibration. The correction is small, is used only when it clearly fits better on parts of the\n"
         "scan it was not worked out from, and never changes the stored calibration. It takes 20 to 60\n"
         "seconds; not at Preview quality. false: the stored calibration is always used as it is."
+    ),
+    "process.sheet_check": (
+        "With the check above, each laser's sheet of light is also checked against the scan's own depth\n"
+        "from the two cameras beside the laser line. A sheet that is clearly off (more than one degree\n"
+        "or 2 mm, and clearly better on parts of the scan it was not worked out from) is replaced for this\n"
+        "scan; the stored calibration is not changed. Smaller differences are left as they are. About 20 to\n"
+        "60 seconds more. false: the sheets are used as the check above leaves them."
     ),
     "process.align_hold_tags": (
         "Aligning two scans that share little of the part (under 70 %) from the AprilTags both saw keeps\n"

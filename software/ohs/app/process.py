@@ -144,8 +144,10 @@ import logging
 import math
 import os
 import time
+import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -219,6 +221,9 @@ class ProcessParams:
     # the scan mends its calibration from its laser lines before it is tracked (module docstring, "The scan mends its
     # calibration"; FEATURE_PLAN X4s). Not with given poses, nor for positioning on targets
     self_calibrate: bool = False
+    # with it: each laser sheet is checked against the scan's own stereo depth beside its line and replaced when that
+    # shows it clearly wrong (:mod:`ohs.calib.sheetfit`; ``SelfCalParams.sheet_check``, Make mesh's ``[process] sheet_check``)
+    sheet_check: bool = True
     # for a pass at given poses: ``report["self_calibration"]`` of the pass the poses come from
     self_calibration: dict | None = None
 
@@ -987,10 +992,12 @@ def _save_lines(out: Path, cloud: Any, lp: Path, files: dict, keep: Any = None, 
 
 
 def _mend_calibration(reader: RecordingReader, calib: ScannerCalibration,
-                      prepare: Callable[[float, str], None] | None) -> tuple[ScannerCalibration, dict]:
+                      prepare: Callable[[float, str], None] | None, pipeline: PipelineParams | None = None,
+                      sheet_check: bool = False) -> tuple[ScannerCalibration, dict]:
     """``(calibration of the pass, report["self_calibration"])``. A failure of the check costs the scan nothing (it is
-    made with the stored calibration); what ``prepare`` raises (a cancelled job) comes out."""
-    from ohs.calib.selfcal import self_calibrate  # noqa: PLC0415
+    made with the stored calibration); what ``prepare`` raises (a cancelled job) comes out. ``sheet_check``: then each
+    laser sheet is checked against the stereo depth of the pass's matcher (``pipeline``, :func:`_check_sheets`)."""
+    from ohs.calib.selfcal import SelfCalParams, self_calibrate  # noqa: PLC0415
 
     stopped: list[BaseException] = []
 
@@ -1003,8 +1010,9 @@ def _mend_calibration(reader: RecordingReader, calib: ScannerCalibration,
             raise
 
     t0 = time.perf_counter()
+    failed = False
     try:
-        out, block = self_calibrate(reader, calib, progress=tell)
+        out, block = self_calibrate(reader, calib, progress=(lambda s, t: tell(0.7 * s, t)) if sheet_check else tell)
         if block["used"]:
             block["calibration"] = out.to_dict()
             out = ScannerCalibration.from_dict(block["calibration"])  # to the last digit what the later passes read
@@ -1013,10 +1021,44 @@ def _mend_calibration(reader: RecordingReader, calib: ScannerCalibration,
             raise
         log.warning("the calibration could not be checked against the laser lines: %s", e, exc_info=True)
         out, block = calib, {"used": False, "reason": f"the check failed ({type(e).__name__}: {e})"}
+        failed = True
     block["seconds"] = round(time.perf_counter() - t0, 1)
     if not block["used"]:
         log.info("the calibration is used as stored: %s", block["reason"])
+    if sheet_check and not failed:
+        out, block = _check_sheets(reader, calib, out, block, pipeline, SelfCalParams(),
+                                   lambda s: tell(0.7 + 0.3 * s, "checking the laser sheets against the stereo depth"),
+                                   stopped)
     return out, block
+
+
+def _check_sheets(reader: RecordingReader, stored: ScannerCalibration, calib: ScannerCalibration, block: dict,
+                  pipeline: PipelineParams | None, params: Any, progress: Callable[[float], None],
+                  stopped: list[BaseException]) -> tuple[ScannerCalibration, dict]:
+    """After the tied mending: ``calib`` (as mended so far, from ``stored``) with each laser sheet the scan's own
+    stereo depth shows clearly wrong replaced (:func:`ohs.calib.sheetfit.check_sheets`), and ``block`` with what was
+    done (``block["sheet_check"]``; a replaced sheet makes the calibration a mended one: ``used``, ``calibration``,
+    and ``lines_mended`` False when the lines alone did not mend it). A failure costs the scan nothing."""
+    from ohs.calib.sheetfit import check_sheets  # noqa: PLC0415
+
+    t0 = time.perf_counter()
+    try:
+        out, rep = check_sheets(reader, calib, pipeline, params, progress=progress)
+    except Exception as e:  # noqa: BLE001 - a failure costs the scan nothing
+        if stopped:
+            raise
+        log.warning("the laser sheets could not be checked against the stereo depth: %s", e, exc_info=True)
+        out, rep = calib, {"replaced": [], "why": f"the check failed ({type(e).__name__}: {e})"}
+    rep["seconds"] = round(time.perf_counter() - t0, 1)
+    block["sheet_check"] = rep
+    if out is calib:
+        return calib, block
+    if not block["used"]:  # mended by the sheets alone: the lines' own reason stays, as lines_reason
+        block.update(used=True, stored_id=stored.id, lines_mended=False, lines_reason=block.get("reason"), reason=None)
+    out = replace(out, id=uuid.uuid4().hex, created=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  steps=copy.deepcopy(stored.steps))
+    block["calibration"] = out.to_dict()
+    return ScannerCalibration.from_dict(block["calibration"]), block  # to the last digit what the later passes read
 
 
 def process_recording(
@@ -1096,7 +1138,7 @@ def process_recording(
         mending = p.self_calibration
         calib = ScannerCalibration.from_dict(mending["calibration"])
     elif poses is None and not dots and p.self_calibrate:
-        calib, mending = _mend_calibration(reader, calib, prepare)
+        calib, mending = _mend_calibration(reader, calib, prepare, p.pipeline, p.sheet_check)
     # positioning on targets reads them in laser frames: refused before anything is written
     if dots and not (reader.has_kinds and np.any(reader.kinds() != "both")):
         raise ValueError(f"{rec_path}: {dot_pass.NEEDS_IN_TURN}")
@@ -1693,7 +1735,7 @@ def process_recording(
                     cpu_path=calib_health.cpu_path_case(report),
                     # Make mesh corrected the calibration: the status says so itself (and reads the height mismatch
                     # that was corrected as "Check recommended" under 0.6 px)
-                    mended=bool(mending is not None and mending["used"]))
+                    mended=bool(mending is not None and mending["used"] and mending.get("lines_mended", True)))
             except Exception as exc:  # noqa: BLE001 - a status must not cost the scan
                 log.warning("the calibration status of the scan failed: %s", exc, exc_info=True)
         report["per_frame"] = rows

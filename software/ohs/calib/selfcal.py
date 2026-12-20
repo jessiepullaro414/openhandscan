@@ -97,6 +97,32 @@ class SelfCalParams:
     #: measure, fit, measure again with the mended calibration (a line far off loses points the first time)
     rounds: int = 2
     workers: int = 4
+    #: after the tied mending each laser sheet is checked against the scan's own stereo depth beside its line and
+    #: replaced when that shows it clearly wrong (:mod:`ohs.calib.sheetfit`); off: as before
+    sheet_check: bool = True
+    #: pictures read for it; points fitted at most per sheet; how far (mm at 1280 px width) a point may lie off the
+    #: fitted sheet and still count for it
+    sheet_frames: int = 60
+    sheet_max_points: int = 30000
+    sheet_inlier_mm: float = 0.7
+    #: a well-founded fit: frames, points, and the tilt pinned down to this (one standard deviation, degrees)
+    sheet_min_frames: int = 12
+    sheet_min_points: int = 600
+    sheet_max_tilt_sd_deg: float = 0.2
+    #: the floor: a smaller change keeps the sheet (degrees of turn, mm of shift at the middle of its points)
+    sheet_min_turn_deg: float = 1.0
+    sheet_min_shift_mm: float = 2.0
+    #: clearly better on the frames a fit did not see: the median distance (mm) from the stereo points to the fitted
+    #: sheet this share of the one to the sheet as it is (and to it with the depth off by one disparity error), and
+    #: this many mm smaller
+    sheet_gain: float = 0.3
+    sheet_gain_mm: float = 0.5
+    #: steady: the fits on the first and the second half of the scan differ at most this much (degrees, mm)
+    sheet_steady_deg: float = 0.5
+    sheet_steady_mm: float = 1.5
+    #: the report's finding that every well-founded sheet asks for one disparity error: at least this far from zero
+    #: and this close to each other (px)
+    sheet_offset_finding_px: float = 0.5
 
 
 @dataclass
@@ -508,11 +534,40 @@ def scan_calibration(report: dict | None, recording: str | Path) -> ScannerCalib
     return ScannerCalibration.load(f) if f.is_file() else None
 
 
-def mended_words(report: dict | None) -> str | None:
-    """What the scan did to its calibration, in one sentence for a person, or None when it did nothing."""
-    block = (report or {}).get("self_calibration") if isinstance(report, dict) else None
-    px = block.get("line_error_px") if isinstance(block, dict) and block.get("used") else None
-    if not isinstance(px, dict):
+def _laser_words(name: str) -> str:
+    """A laser's name as the app shows it ("Horizontal 2" for ``horizontal_2``): the mapping of the app's chips
+    (``ohs.server.calibration._chip``), kept here so that the engine does not import the server."""
+    from ohs.vision.laser import line_family  # noqa: PLC0415
+
+    fam = line_family(name)
+    rest = name[len(fam) + 1:].replace("_", " ")
+    return fam.capitalize() + (f" {rest}" if rest else "")
+
+
+def _sheet_words(block: dict) -> str | None:
+    """The sheets the scan replaced from its own pictures (:mod:`ohs.calib.sheetfit`), in one sentence, or None."""
+    sc = block.get("sheet_check")
+    names = sc.get("replaced") if isinstance(sc, dict) else None
+    if not names:
         return None
-    return (f"The calibration was corrected from the laser lines: they were {px['before']:.1f} pixels off between the "
-            f"cameras, now {px['after']:.1f}")
+    floor = float(SelfCalParams.sheet_min_shift_mm)
+    parts = []
+    for k, n in enumerate(names):
+        s = sc["sheets"][n]
+        mm = f" and {abs(s['shift_mm']):.1f} mm" if abs(s["shift_mm"]) >= floor else ""
+        parts.append(f"the {_laser_words(n)} laser{' was' if k == 0 else ''} {s['turn_deg']:.1f} degrees{mm} off")
+    said = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return (said[0].upper() + said[1:] + "; this scan was corrected from its own pictures. Run the Lasers step in "
+            "Setup again")
+
+
+def mended_words(report: dict | None) -> str | None:
+    """What the scan did to its calibration, in a sentence or two for a person, or None when it did nothing."""
+    block = (report or {}).get("self_calibration") if isinstance(report, dict) else None
+    if not (isinstance(block, dict) and block.get("used")):
+        return None
+    px = block.get("line_error_px") if block.get("lines_mended", True) else None
+    lines = (f"The calibration was corrected from the laser lines: they were {px['before']:.1f} pixels off between the "
+             f"cameras, now {px['after']:.1f}") if isinstance(px, dict) else None
+    said = [w for w in (lines, _sheet_words(block)) if w]
+    return ". ".join(said) if said else None

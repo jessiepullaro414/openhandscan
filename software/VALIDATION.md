@@ -12076,6 +12076,95 @@ offered. A poor step is still saved only through "Save anyway", as before.
 - Guard: `tests/test_laser_views_disagree.py` (15 tests; on the engine before the change the main one fails with the
   grade "usable").
 
+## A scan corrects a laser sheet its own stereo depth shows to be wrong (on by default, 2026-12-20)
+
+**What was wrong.** In the piston scan of 2026-12-19 made again with today's engine, the raw laser points of three of
+the four lasers lay far from the scan's own mesh: second horizontal a median 2.6 mm (73 % more than 1.5 mm off),
+horizontal 2.0 mm (61 %), against 0.26 mm (1 %) for the second vertical. The cause is the stored calibration: the
+second horizontal laser's sheet is turned 4.2 degrees against what the scan shows (about its pointing direction, so the
+error runs from +14 mm at the left of the picture to -50 mm at the right), the horizontal one 2.0 degrees and 3 mm.
+The turn is steady over the scan (4.19 to 4.46 degrees in eleven blocks of 10 s). The calibration mending of
+2026-12-16 cannot see it: a sheet turned about the laser's pointing direction still closes on its own line in both
+pictures. The stereo check passes it too (a level line covers its whole row in both pictures), and the depth check
+passes points 7 to 17 mm off, because the matcher's own doubt at a level laser line is a median 67 to 75 mm on the
+graphics card (22 to 27 mm on the processor) and the check allows four times that. That check is not changed here.
+The manifold scan of 2026-12-14 has the same fault on its vertical laser (2.5 degrees and 3 mm).
+
+**The change** (`ohs.calib.sheetfit`, `[process] sheet_check`, on; after the calibration mending, not at Preview
+quality, not with given poses). On up to 60 lit frames spread over the scan it takes the stereo depth 6 and 9 px
+beside each laser line (not on the line), gives every line pixel to its laser by the engine's own rule, and fits one
+sheet per laser through those points (robust: 300 seeded tries, 0.7 mm at full size). A sheet is replaced only when
+all of this holds:
+
+- the fit is well founded (12 frames and 600 points or more, its tilt known to 0.2 degrees) and steady: fitted on the
+  first and on the second half of the frames, the two agree within 0.5 degrees and 1.5 mm;
+- it is 1.0 degree or 2.0 mm or more from the stored sheet, and not more than 10 degrees or 10 mm (further off it is
+  not this laser's line);
+- it is not another laser's line (nearer to another sheet than to its own, by turn and shift together);
+- on the frames the fit did not see, the fitted sheet (C) is clearly nearer to the stereo points than the stored
+  sheet (A), and than the stored sheet with the stereo depth corrected by its own best sideways disparity error and
+  depth scale (B): C at most 0.3 of each and 0.5 mm below each. B is the explanation "the depth is off, the sheet is
+  right"; a sheet that B explains is kept and the report says the two cannot be told apart.
+
+A replaced sheet is used for the whole pass and everything after it; the stored calibration is never changed. The
+scan's summary says, for example, "The Horizontal 2 laser was 4.1 degrees off; this scan was corrected from its own
+pictures. Run the Lasers step in Setup again".
+
+**The owner's scans, made again on the graphics card** (Standard quality; raw laser points against the scan's own
+mesh, of the points within 8 mm: median, share more than 1.5 mm off; the mesh itself is the same to the vertex in
+both, since the plain mesh is made from stereo depth):
+
+| scan | laser | before: points, median, over 1.5 mm | after: points, median, over 1.5 mm | sheet |
+|---|---|---|---|---|
+| piston 12-19 | second horizontal | 644,255 (49 % within 8 mm), 2.60 mm, 73 % | 1,199,604 (99 %), 0.43 mm, 7 % | replaced, 4.1 degrees |
+| piston 12-19 | horizontal | 121,896 (80 %), 2.00 mm, 61 % | 140,980 (100 %), 0.48 mm, 5 % | replaced, 2.0 degrees, 3.0 mm |
+| piston 12-19 | second vertical | 648,478, 0.26 mm, 1 % | the same | kept (0.11 degrees) |
+| piston 12-19 | vertical | 2,996 (64 %), 1.07 mm, 48 % | the same | kept: the points fitted are the second vertical's line |
+| manifold 12-14 | vertical | 57,250, 0.83 mm, 23 % | 324,963, 0.37 mm, 5 % | replaced, 2.5 degrees, 2.9 mm |
+| manifold 12-14 | second horizontal | 724,328, 0.55 mm, 17 % | the same | kept (0.10 degrees) |
+| manifold 12-14 | second vertical | 2,973, 0.41 mm, 13 % | the same | not checked (40 points) |
+
+Laser points in all: piston 1,417,625 to 1,992,058 (in the result 1,205,889 to 1,583,315), manifold 784,551 to
+1,052,264 (910,688 in the result after). The check took 22 s and 17 s of the 587 s and 2,043 s; no graphics-driver
+time-out. Offline on the saved results of the other scans (processor): 12-18 horizontal replaced (1.6 degrees), 12-17
+23:49 second horizontal replaced (3.8 degrees), the pistons scan of 12-16 nothing replaced (all four within 0.25
+degrees). On the processor the check takes 34 to 56 s.
+
+**What must not happen: a right sheet replaced.** Simulated scans (scale 0.5) with all four sheets right and only the
+stereo wrong, each a guard test or the independent review's own run:
+
+| the stereo is wrong by | first form of the rule (old sheet against fit only) | as adopted |
+|---|---|---|
+| a sideways camera angle of 3 px | nothing replaced | nothing replaced |
+| 5 px | vertical and horizontal replaced | nothing replaced |
+| 8 px | vertical replaced by a sheet turned 37.8 degrees | nothing replaced |
+| 12 px, and the same four the other way | not run | nothing replaced |
+| an up/down camera angle of 1, 2, 4 px | not run | nothing replaced |
+| a baseline 0.94, 1.03, 1.06, 1.10 times the true one | 1.10: horizontal replaced (with the sideways term only) | nothing replaced |
+| a sheet turned 4 degrees with 3 px sideways, or with the baseline 1.03 | - | that sheet only |
+
+With a right calibration, and with the switch off, the result is the same to the byte (mesh and points) as before
+the change.
+
+**Limits.**
+
+- A sheet that is only shifted or pitched, seen over a narrow range of depths, cannot be told from a depth error:
+  it is kept, and the report says so. The stronger "depth is off" explanation leaves less room for small real faults:
+  the closest real one is the manifold's vertical laser (C 0.20 of B against the limit of 0.3, 0.86 mm below it
+  against 0.5).
+- When the stereo itself is biased, a replaced sheet follows the biased depth (simulated: 0.43 degrees left on the
+  vertical sheet at 3 px sideways).
+- Between 0.25 and 1.0 degrees nothing is decided: the 12-18 scan's second horizontal reads 0.68 degrees off and is
+  kept (replacing it looked worse against that scan's laser-refined mesh, which is not a fair judge).
+- The piston's vertical laser still gives under 3,000 points a scan, half of them more than 1.5 mm off: its line is
+  hardly found, and what is fitted there is the second vertical's line. Not solved here.
+- The thresholds rest on five real scans with a fault and one without.
+- The check uses the ordinary matcher (no near search); on the processor with the flip average as the pass has it.
+- The Lasers step that stored these sheets is the subject of the section above ("The Lasers step when a laser's
+  views disagree about its sheet").
+- Guard: `tests/test_sheet_check.py` (27 tests; before the change the piston-like case leaves the laser points 0.35
+  and 0.68 mm off).
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

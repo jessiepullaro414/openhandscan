@@ -900,8 +900,11 @@ def report_status(report: dict) -> dict | None:
 
 
 def mended_report(report: dict | None) -> bool:
-    """Make mesh corrected this scan's calibration from its laser lines (``report["self_calibration"]["used"]``)."""
-    return _at(report, ("self_calibration", "used")) is True
+    """Make mesh corrected this scan's calibration from its laser lines (``report["self_calibration"]["used"]``), the
+    cameras included: not when only a laser sheet was replaced from the stereo depth (``lines_mended`` False,
+    :mod:`ohs.calib.sheetfit`), which leaves the camera rows as stored."""
+    return (_at(report, ("self_calibration", "used")) is True
+            and _at(report, ("self_calibration", "lines_mended")) is not False)
 
 
 def lines_of_report(report: dict) -> list[str]:
