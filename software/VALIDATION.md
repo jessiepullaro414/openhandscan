@@ -11974,8 +11974,9 @@ What the runs show, and what they do not:
   within 1.1 s after a right re-lock. A slide like that is run-to-run spread of today's tracker on this part; one run
   per arm cannot separate it from the search's effect.
 - The slowed replay on the graphics card (150 ms added to every picture), where today's tracker loses nearly
-  everything after its first loss (99.5 % of the time in the one run made), was not run with the search: the runs
-  stopped when a graphics-driver time-out report was found (made at 00:55, with no graphics job of this work running).
+  everything after its first loss, was run with the search later the same day (second table below). The first runs
+  had stopped when a graphics-driver time-out report was found (made at 00:55, with no graphics job of this work
+  running); the owner said to resume.
 
 **The slow-PC case on the processor path** (first minute of scan 10, 150 ms added to every picture, two runs per arm
 in turn). This is the case the search was meant for:
@@ -11990,6 +11991,27 @@ The search does what it was built for here: with 6 places the scanner is followe
 where today's tracker gave up for most of it in three runs of four. But three of the four search runs took a look-alike
 place 89 to 183 mm off (as today's tracker did once in two), and what is followed from there is shown and fused at the
 wrong place. More followed, and more of it wrong: not "better or same", so it stays out.
+
+**The slow-PC case on the graphics card** (the whole of scan 10, 150 ms added to every picture, two runs per arm;
+pictures 60197 to 60912 left out as above):
+
+| | time lost | pictures followed | of them more than 10 mm off |
+|---|---|---|---|
+| today's starts | 99.7 % and 99.7 % (99.5 % in the run of the night) | 2 and 2 | 0 and 0 |
+| search, 3 places | 99.6 % and 20.4 % | 2 and 412 | 0 and 3 |
+| search, 6 places | 98.5 % and 66.8 % | 6 and 157 | 0 and 103 |
+
+- In four of the six runs the scan is lost within its first 4 s (at 1.7, 1.8, 3.4 and 3.2 s) and hardly comes back.
+  The model then holds a few pictures only, and the reasons counted are `few_inliers` and `model_not_visible`: there
+  is nothing to land on, with or without a search. (The run with 6 places that came back did so after 29 s, was lost
+  again 2 s later for 107 s, and again at 144 s to the end.)
+- One run with 3 places got past the start and followed four fifths of the scan, 3 pictures more than 10 mm off
+  (worst 25 mm), with thirteen re-locks through the search, none seen at a wrong place.
+- One run with 6 places followed a third of the scan, and two thirds of that on a look-alike place 91 to 188 mm off.
+
+The same verdict, and the spread from run to run is as wide as the effect. What these runs add: on a slowed PC a scan
+is mostly lost in its first seconds, before there is a model worth getting back to. A search over the model cannot
+help there; that start is its own problem.
 
 Limits: one scan, one part with a repeating shape; simulated losses on the bed; one live run per arm. What would have
 to hold before it comes back: a way to tell the right place from a look-alike one repeat away (the evidence numbers
