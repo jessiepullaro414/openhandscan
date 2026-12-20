@@ -97,7 +97,22 @@ So step A is finished as far as it pays: what is left in Python on a frame's pat
 
 **OpenCV from Rust gives the same numbers (2026-12-19).** The official OpenCV 5.0.0 library called through the `opencv` crate (0.102, Microsoft's toolchain) against the installed `cv2`: 25 routines of the frame's path byte for byte the same on three recorded frames; the same library through its own Python binding, 62 of 62. The build needed three workarounds (a stand-in for the `clang` program, the check of the compiler's version switched off, two unused symbols of the neural-network part forced past the linker), and the module would have to move from the MinGW toolchain to Microsoft's. Decision 1 is open; this says only that the crate does not change numbers.
 
-**What the measurement points to instead: the next frame's depth begun while a frame is tracked.** The pipeline can do it (`process(ahead=...)`, the live scan's `[live] depth_ahead`); Make mesh did not use it. As an experiment behind `OHS_MESH_AHEAD=1` (`ohs/app/process.py`; a tracked pass only, never across a laser-only frame, a cut or a forgotten near switch), with the depth and the near check of such frames kept for the later passes like any other (`ohs/app/pipeline.py`): five runs with it and three without, in turn, on the same 600 frames. The mesh, the camera path, the laser points and every kept file are identical in all eight. The pass took 123, 125, 123, 127 and 131 s with it against 138, 134 and 136 s without (medians 125 and 136, 8 % less); a frame 176 ms against 195 (medians); processor time 200 s against 179 s. One recording, 600 frames; the whole Make mesh and a second recording are not measured.
+**What the measurement points to instead: the next frame's depth begun while a frame is tracked.** The pipeline can do it (`process(ahead=...)`, the live scan's `[live] depth_ahead`); Make mesh did not use it. It is now on in Make mesh's tracking pass (`ProcessParams.depth_ahead`, `ohs/app/process.py`; `OHS_MESH_AHEAD=0` in the environment turns it off; a tracked pass only, never across a laser-only frame, a cut or a forgotten near switch). The depth and the near check of a frame begun ahead are kept for the later passes like any other (`ohs/app/pipeline.py`).
+
+The order on the graphics card matters: the next depth is queued behind this frame's ray cast, not before it (the tracker calls `MarkerlessTracker.after_ray_start` once its ray cast is queued). Queued before it, the ray cast waited 94 to 135 ms behind the depth and a second recording gained nothing (141 and 143 s against 138 and 140 s).
+
+Measured 2026-12-19 on the mini PC (Radeon 680M), 600 frames, taking turns, with the final order:
+
+| Recording | On (s) | Off (s) | Less |
+|---|---|---|---|
+| scan 20261216-161108 | 154, 156, 157 | 170, 174, 170, 177 | 9 % |
+| scan 20261214-191005 | 115, 122 | 129 | 8 % |
+
+The mesh, the camera path, the laser points and every kept file are identical with it on and off in every run. Processor time rises (about 335 s against 260 s on the first recording): the work overlaps, it is not less. Tests with it on: 366 on the graphics card (0 failures, 3 skipped), 71 on the processor.
+
+On a faster card it gains nothing and costs nothing: on a laptop's RTX 3070 Ti (depth 39 ms a frame against about 130 here) the pass took 84 and 80 s with it against 82 and 82 s without on the first recording, 77 and 75 s against 75 and 75 s on the second, the same files with it on and off; its tests 361 passed, 5 skipped. There is little waiting for the card to overlap there.
+
+Not measured: the whole Make mesh (the later passes after a pass tracked this way read the same kept files, which are identical), and more than 600 frames.
 
 ### C. The mesh out of the model (M)
 

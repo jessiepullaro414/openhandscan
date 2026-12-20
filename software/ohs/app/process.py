@@ -212,6 +212,10 @@ class ProcessParams:
     # folder of the run's own (Make mesh: one per job, removed at its end) where each tracked frame's depth is kept for
     # the later passes of the same run, which read it instead of matching again. None: off
     depth_cache_dir: str | None = None
+    #: the next frame's depth is begun while a frame is tracked (pipeline "Depth one frame ahead"): the same depth,
+    #: poses and model, a shorter pass on a graphics card (RUST_PLAN step B, measured 2026-12-19). Only in a tracked
+    #: pass. ``OHS_MESH_AHEAD=0`` in the environment turns it off without a setting
+    depth_ahead: bool = True
     # the scan mends its calibration from its laser lines before it is tracked (module docstring, "The scan mends its
     # calibration"; FEATURE_PLAN X4s). Not with given poses, nor for positioning on targets
     self_calibrate: bool = False
@@ -1301,10 +1305,10 @@ def process_recording(
     frames = reader.iter_ahead(order, READ_AHEAD_FRAMES)  # a thread reads the next frames meanwhile
     t_cut = reader.times() if cuts else None  # the near switch forgets its memory across a cut (pipeline "Near depth")
     t_prev_frame: float | None = None
-    # EXPERIMENT (RUST_PLAN step B, measured 2026-12-19): the next frame's depth begun while this one is tracked
-    # (pipeline "Depth one frame ahead"). Only in a tracked pass, and never across a frame the loop treats
-    # specially (laser-only frames, cuts, a forgotten near switch): there the next frame is made in its own turn.
-    ahead_on = os.environ.get("OHS_MESH_AHEAD") == "1" and poses is None and not cuts
+    # The next frame's depth begun while this one is tracked (ProcessParams.depth_ahead). Only in a tracked pass, and
+    # never across a frame the loop treats specially (laser-only frames, cuts, a forgotten near switch): there the
+    # next frame is made in its own turn.
+    ahead_on = bool(p.depth_ahead) and os.environ.get("OHS_MESH_AHEAD") != "0" and poses is None and not cuts
     peeked: list = []
     pairs = zip(order, frames)
 
