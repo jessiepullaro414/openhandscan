@@ -64,7 +64,7 @@ ohs app
 - **Built and scanning.** The first unit has scanned real engine parts on a bench; the pictures above are from it.
 - **Size:** on a stack of two pistons the scanned height agrees with the measured one (about 145 mm), while the upper piston's skirt reads 82.0 mm across against 83.5 mm with calipers: round surfaces come out about 0.7 mm small on each side. That is the main accuracy fault being worked on.
 - **Tracking on bare metal:** without stickers the scanner can still lose its place on shiny or plain surfaces, and getting back after that is being improved now.
-- **Projector:** the LED dot projector of the first build is too dim at scanning distance; [docs/BUILD.md](docs/BUILD.md#brighter-led-projector) has a brighter version.
+- **The LED dot projector did not work on the first build.** It lights, but its dots are too dim to show at scanning distance, so every scan here was made without it, from the part's own shape and the laser lines. [docs/BUILD.md](docs/BUILD.md#brighter-led-projector) describes a brighter version (more current, a faster lens); it has not been tried on hardware yet.
 - **Checked on a simulator first:** every change to the processing is measured on simulated scans with a known true shape and then on recorded real scans. [software/VALIDATION.md](software/VALIDATION.md) has the numbers (long and technical).
 
 Questions, ideas and bug reports are welcome in the issues.
@@ -140,7 +140,7 @@ STLs are in `stl/` and already oriented for printing. **No supports needed.**
 | `head.stl` **or** `head_led.stl` | front face down | Projector option A or B. ~166 × 138 mm footprint, 36 mm tall. 5 walls, 40 % gyroid. The two cheeks under the camera block (the yoke) clamp the top of the grip. |
 | `led_cartridge.stl` | front face down | Option B only: holds the mask, the LED star and the lens holder |
 
-**The build currently follows option B (the LED projector):** print `head_led.stl` and `led_cartridge.stl`. Option A stays available.
+**The build currently follows option B (the LED projector):** print `head_led.stl` and `led_cartridge.stl`. Option A stays available. On the first real build this projector was too dim to be of use (see [Where it stands](#where-it-stands)); the scanner works without it.
 
 Option B parts come in two versions:
 - `head_led.stl` + `led_cartridge.stl` fit the **Arducam metal M12 holder** (20 mm hole spacing, 10 mm tall).
@@ -183,7 +183,7 @@ IMU (LSM6DSOX): VIN ── 3V3 (pin 36)  GND ── GND  SDA ── GP4 (pin 6) 
   - VBUS → toggle → LED **+**; LED **−** → 8.2 Ω 3 W resistor → IRLB8721 drain; source → GND.
   - Gate → GP6 directly, plus a 10 kΩ pull-down from gate to GND.
   - The Pico's USB port then supplies ≈0.45 A in total.
-  - On the first real build this projector was too dim. A 3.9 Ω 5 W resistor and a faster lens make it brighter: see [Brighter LED projector](docs/BUILD.md#brighter-led-projector).
+  - On the first real build this projector was too dim to show its dots at scanning distance. A 3.9 Ω 5 W resistor and a faster lens should make it brighter (not tried on hardware yet): see [Brighter LED projector](docs/BUILD.md#brighter-led-projector).
 - Solder the transistor circuits on a small perfboard scrap, or dead-bug them with heat-shrink, and tuck it inside the grip. The 8.2 Ω resistor gets warm (~1 W), so give it air.
 - Wires from the head to the grip run through the slot under the camera: camera USB, 1× +5 V, 3× laser returns, 4× IMU.
 - A 6 mm slit joins that slot to the head's back edge. With the back cover off, the wires slide out to the back one at a time, so the head can be swapped for a reprinted one without desoldering anything. The back cover has no bottom-centre screw because the slit runs there. `cable_slit = 0` in `scanner.scad` closes it again.
