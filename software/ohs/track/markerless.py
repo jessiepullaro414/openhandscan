@@ -989,6 +989,9 @@ class MarkerlessTracker:
         self.device = _resolve_device(self.params.device)
         p = self.params
         self._gpu: Any = None  # GpuTsdfVolume when the model is on the GPU
+        #: called once, right after the next ``track`` has queued its ray cast on the graphics card (then cleared);
+        #: left set when that ``track`` queued none
+        self.after_ray_start: Callable[[], None] | None = None
         self._vbg: Any = None
         self._gpu_status = self._make_gpu_volume(str(p.model_backend).strip().lower())
         self._trunc_mm = float(self._gpu.trunc_mm if self._gpu is not None else p.trunc_mm)  # kept after close()
@@ -1916,6 +1919,14 @@ class MarkerlessTracker:
                        self._gpu.raycast_start(T_pred, self._K_ray, self._ray_size, self._raycast_weight_threshold(),
                                                max(int(p.model_normal_window), 1), border_mm=small_first))
         t_queue = time.perf_counter() - tr
+        cb, self.after_ray_start = self.after_ray_start, None
+        if cb is not None and self._gpu is not None:
+            # the ray cast is queued: what the caller wants on the graphics card behind it (the next frame's depth,
+            # ohs.app.pipeline "Depth one frame ahead") is begun now, so that this frame's ray cast is not held up by it
+            self._gpu.queue.flush()
+            cb()
+        elif cb is not None:
+            self.after_ray_start = cb  # not queued here: left to the caller
         src = self._source_points(depth)
         if len(src[-1][0]) < self._min_src and alt_depth is not None and not used_alt:
             depth, used_alt = alt(), True

@@ -1319,7 +1319,9 @@ class FramePipeline:
             self._settle_filter()
             left_r, right_r = self.rectifier.rectify(nxt.left, nxt.right)
             rect_ms = _ms(t0)
-            nc = self.near.check(left_r, right_r, self._near_on) if self.near is not None else None
+            nc = None
+            if self.near is not None:  # kept beside the depth like a check made in the frame's own turn
+                nc = self._near_check(left_r, right_r, nxt, _frame_digest(nxt) if self.depth_cache is not None else None)
             est = self._estimator_for(nc)
             job = est.start(left_r, right_r, sigma=self.has_confidence)
         except Exception as exc:  # noqa: BLE001
@@ -1625,10 +1627,11 @@ class FramePipeline:
                 mine_est.drop()
                 mine = None
             t0 = time.perf_counter()
-            if cache is not None and mine is None:  # the depth kept by an earlier pass (module docstring)
+            if cache is not None:  # the depth kept by an earlier pass (module docstring)
                 settings = self._depth_settings_digest(wide=want_wide)
                 cache_key = _cache_key(int(frame.index), frame_digest, settings)
-                kept = cache.get(cache_key, int(frame.index))
+                if mine is None:  # a depth begun ahead is collected, and kept below like any other
+                    kept = cache.get(cache_key, int(frame.index))
             if kept is not None:
                 depth, sigma = kept[0], kept[1]
                 est = self.depth_estimator  # its device buffer is not this frame's: the filter uploads the map
@@ -1706,8 +1709,15 @@ class FramePipeline:
                 depth=depth if seen is None else seen, depth_sigma=sigma, rejected=rejected, depth_gaps=gaps,
                 exclude=self._laser_skip, left_out_counts=dropped))
 
+        ahead_at_ray = False
         if ahead is not None and self.depth_estimator is not None:  # the next frame's depth, while this one is tracked
-            self._start_ahead(ahead, tim)
+            if pose is None and p.mode == "markerless" and getattr(self.tracker, "_gpu", None) is not None:
+                # behind this frame's ray cast on the graphics card, not before it: the tracker begins it when its
+                # ray cast is queued (MarkerlessTracker.after_ray_start), and it is begun below if it queued none
+                self.tracker.after_ray_start = partial(self._start_ahead, ahead, tim)
+                ahead_at_ray = True
+            else:
+                self._start_ahead(ahead, tim)
 
         if near_wide is not None:  # the tracking models' ray cast starts as this frame's depth reaches ("Near depth")
             self._near_ray_start(near_wide)
@@ -1725,7 +1735,14 @@ class FramePipeline:
                 raise ValueError("this pipeline does not track (PipelineParams.tracking=False): pass the frame's pose")
             if p.feature_odometry:  # the odometry's pictures of this frame (only with the option on)
                 self._fo_frame = (left_r, right_r, futs)
-            track = self._track_markerless(depth, t, tim, extra, sigma)
+            try:
+                track = self._track_markerless(depth, t, tim, extra, sigma)
+            finally:
+                late = None
+                if ahead_at_ray and self.tracker is not None:
+                    late, self.tracker.after_ray_start = self.tracker.after_ray_start, None
+            if late is not None:  # no ray cast was queued (a first frame, a lost one): begun now
+                late()
             self._fo_frame = None
             if self._ps is not None:
                 w = self._ps.take_wait()

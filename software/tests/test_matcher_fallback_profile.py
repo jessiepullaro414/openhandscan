@@ -61,6 +61,19 @@ class FakeGpuMatcher:
         self._call()
         return self.cpu.disparity(left_r, right_r)
 
+    def start(self, kind, ml, mr, left_r, right_r):
+        """A depth begun ahead (DepthEstimator.start): a lost device shows as the job is queued."""
+        self._call()
+        return kind, left_r, right_r
+
+    def finish(self, started):
+        kind, left_r, right_r = started
+        if kind == "depth_sigma":
+            disp, sig = self.cpu.disparity_with_sigma(left_r, right_r, sigma=True)
+            depth = self.cpu.depth_from_disparity(disp)
+            return None, depth, self.cpu.sigma_z(depth, sig)
+        return self.cpu.depth_from_disparity(self.cpu.disparity(left_r, right_r))
+
     def device_depth(self):
         return None
 
