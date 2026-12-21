@@ -12530,6 +12530,73 @@ stray-vertex counts; tracked poses; other seeds; 0.5 mm cells. What the scans ca
 readings by direction, a matt plate of known length, and the same pistons with developer spray (whether D's
 shortfall is the bare metal).
 
+## A scan that starts on patchy depth tracks on the processor path (on by default there, 2026-12-21)
+
+**The fault.** The owner's pistons scan of 2026-12-16 16:11 (161108, no dot pattern) tracked 1 of 2,935 frames
+on the processor path ("lost: model_not_visible") and 2,388 on the graphics card. The matcher was not the
+reason: its first frame has 164,748 pixels of raw depth on the processor against 184,222 on the card, and
+leaving out the hole borders leaves 91,557. The filtered depth is refused on both paths, so the scan lives on
+the raw-depth tracker from its second frame, and two rules of the processor path lost it there: the second frame
+has 186 inliers of 559 points (fitness 0.33, rms 0.39 mm) where `min_inliers` asks for 300, and a young model's
+ray cast shows only what every frame so far has seen, which patchy depth makes smaller with each frame.
+(`with_raw_depth` in a report is the share of frames tracked in detail mode, not depth coverage.)
+
+**The rule** (`MarkerlessTracker.young_retry`, `_retry_young`, the `YOUNG_RETRY_*` constants in
+`ohs/track/markerless.py`; switched on by `FramePipeline._make_probe` for the raw-depth tracker on the processor
+path at full resolution only; no setting, no report key). While the model holds at most 20 frames, a frame that
+failed `few_inliers` or `low_fitness` is registered once more against all surface seen once, and kept only with
+at least 150 inliers, an rms of at most 1.0 mm and a step of at most 10 mm from the prediction (widened after
+lost frames as the jump limit is), every other gate as it was. Without the rms and step limits a first version
+took a plane that was not in the scene, 20 mm off; that case is a test. The constants are fitted on this one
+scan and the synthetic case. `info["young_model"]` says whether the retry kept the frame.
+
+**161108 in full, same commit (RTX 3070 Ti laptop), processor / card:**
+
+| | processor | card |
+|---|---|---|
+| tracked of 2,935 | 2,417 (82.4 %) | 2,388 (81.4 %) |
+| `relock_unproven` | 101 | 16 |
+| laser points `vertical` / `vertical_2` | 537,160 / 423,704 | 400,380 / 443,302 |
+| laser points `horizontal` / `horizontal_2` | 276,514 / 468,740 | 286,897 / 562,303 |
+| mesh vertices (different mesh models) | 515,747 | 466,408 |
+| time | 2,151 s | 597 s |
+
+- The retry kept processed frames 1 to 13 and never fired after: inliers 186 to 475 (median 378; only frame 1
+  under 275), rms 0.37 to 0.52 mm, step 0.12 to 3.10 mm, fitness 0.33 to 0.60.
+- The two paths' scanner positions differ by 1.84 mm at the median (25.8 mm at most): 0.31 mm at processed
+  frame 20, 0.42 at 100, 1.31 at 750, 1.79 at 1,000. So about 0.3 mm is there when the retry stops and the rest
+  grows later. There is no ground truth here to say which path is right.
+- The 101 are not the rule's: the same scan started at recorded frame 250, where it tracked before, gives 105
+  before and after (tracked 2,184 of 2,810; trajectory, laser points and mesh byte-identical). Why the
+  processor path leaves more frames unproven than the card on this scan is not looked into.
+- The card's trajectory is identical to the run before the change.
+
+**Checked on the owner's PC from a frozen copy of the branch (Ryzen 7 7735U, Radeon 680M):**
+
+| | before (7f64381) | after (e0ca38d) |
+|---|---|---|
+| new `test_cpu_patchy_start.py`, processor | 3 failed, 1 passed | 4 passed |
+| 161108, first 300 recorded frames, processor: tracked of 150 | 1 | 140 (7 `few_inliers`, 3 `relock_unproven`) |
+| ... mesh vertices / laser points | 3,147 / 157 | 48,550 / 79,844 |
+| manifold 191005, first 300 recorded frames, processor | 150 of 150 | trajectory, mesh, laser points byte-identical |
+
+Sixteen test files pass on both paths on both PCs (processor / card here: cpu_patchy_start 4 / 4,
+app_pipeline_sparse_probe 8 / 8, track_sparse_model 23 + 7 skipped / 30, cpu_path_defaults 3 + 1 / 4,
+cpu_detail_depth 2 / 2, app_pipeline 26 + 4 / 30, track_start 12 / 12, app_pipeline_relock_probation 25 / 25,
+app_pipeline_features 33 / 33, matcher_fallback_profile 9 + 1 / 10, near_depth_unchanged 87 / 87,
+live_depth_ahead 27 + 3 / 28 + 2, app_process_unchanged 3 / 3 skipped, track_markerless 29 / 29,
+track_markerless_relock 41 / 41, track_markerless_weak_view 17 + 1 / 18). No driver timeout.
+
+**Scans that tracked before are left alone** (laptop, processor, first 1,000 recorded frames, before and
+after): 160627, Scan 10, 160833 and the manifold are byte-identical in trajectory, laser points and mesh, 500 of
+500 tracked, and the retry never fired.
+
+**Known limits.** 161108 started at recorded frame 750 or 1,000 is still lost for good on the processor (1 of
+25; the card tracks 25 of 25): those starts have 30 to 65 inliers at a fitness of 0.10 to 0.22, under any limit
+worth having; a new start after a loss (`reseed_after_lost`) would be the place for it and is off. Not run on
+this change: the full test suite, the scorecard, the other scans in full on the processor, and the accuracy of
+the rescued frames against anything but the card's path.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
