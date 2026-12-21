@@ -71,7 +71,9 @@ Switching later, or frame by frame, was much worse on the simulator: the part go
 at poses that had already slid, and the filter's leftover fragments of it look well held once it
 is there but are biased (``VALIDATION.md``, "Large and detailed parts"). Smooth parts (the sphere,
 the car panel, the door trim) never switch. A scan that starts on a smooth part and only later
-reaches a detailed one stays on the filtered depth.
+reaches a detailed one stays on the filtered depth. On the processor path at full resolution the second tracker
+registers a frame its young model would lose once more on easier terms (:mod:`ohs.track.markerless`, "A patchy
+start"): without the dot pattern the scan lives on it from its second frame.
 
 **The scan's start** (``PipelineParams.start_frames``, ``start_sweeps``, ``start_predict``, ``start_first``,
 ``start_together``, ``start_detail``; ENGINE_PLAN X4b; off unless set). The first frame of a scan is registered
@@ -2231,6 +2233,14 @@ class FramePipeline:
                                                  "features_inliers": int(r.n_inliers),
                                                  "run_frames": n_run, "run_mm": round(mm_run, 1)})
 
+    def _make_probe(self) -> MarkerlessTracker:
+        """The detail probe's tracker. On the processor path at full resolution a frame its young model would lose is
+        registered again on easier terms (``ohs.track.markerless``, "A patchy start"): only here, on the raw depth, so
+        what the filtered depth's tracker holds, and with it which one goes on, is decided as before."""
+        probe = MarkerlessTracker(self.K, self.image_size, self.track_fusion_params)
+        probe.young_retry = self._cpu_path and self.cpu_defaults_full
+        return probe
+
     def _probe_track(self, d_track: np.ndarray, depth: np.ndarray, t: float, R_prior: np.ndarray | None,
                      alt: np.ndarray | None = None) -> TrackResult:
         """A frame at the start of a scan (module docstring, "Detailed parts"): tracked on the
@@ -2238,7 +2248,7 @@ class FramePipeline:
         the filtered depth can't hold the pose (a detailed part), the second tracker, consistent from the first
         frame on, takes over for the whole scan; after ``DETAIL_PROBE_FRAMES`` it is dropped."""
         if self._probe is None:
-            self._probe = MarkerlessTracker(self.K, self.image_size, self.track_fusion_params)
+            self._probe = self._make_probe()
             self._near_ray_start()  # its ray cast starts where this frame's does ("Near depth")
         res = self._track_main(d_track, None, t, R_prior)
         res_p = self._probe.track(with_raw_depth(d_track, self._detail_raw(depth)) if alt is None else alt,
@@ -2274,7 +2284,7 @@ class FramePipeline:
         # the window rule: the probe tracks the whole start, however long (it decides on all of its frames)
         if self.params.start_detail == "window" and (self._probe_left > 0 or self._probe is not None):
             if self._probe is None:
-                self._probe = probe = MarkerlessTracker(self.K, self.image_size, self.track_fusion_params)
+                self._probe = probe = self._make_probe()
                 self._near_ray_start()  # its ray cast starts where this frame's does ("Near depth")
             res = self._track_main(d_track, None, t, R_prior)
             self._probe_res = self._probe.track(alt, None, t, R_prior)
@@ -2599,6 +2609,7 @@ class FramePipeline:
         de = self.depth_estimator
         open3d = self.dual_model and getattr(self.tracker, "model_backend", None) == "open3d"
         cpu = open3d and de is not None and de.backend == "cpu"
+        self._cpu_path = cpu
         # a GPU matcher that fails mid-scan (review 1, pipeline F2): the scan then runs with what this table gives the
         # combination it is in, settings the user left None only. With the Open3D model that is the CPU path: the
         # flip (DepthEstimator.flip_on_fallback, from the failing frame on) and its 2 px rule, the guard, the weight
