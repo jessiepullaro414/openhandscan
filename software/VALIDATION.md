@@ -12225,6 +12225,71 @@ numbers and final sheets equal the previous commit's. With nothing starved the c
 - Guard: `tests/test_sheet_check.py` (34 tests; before the change the starved case is not replaced: "the stereo
   depth may be off instead"). Tests green on the processor and the Radeon 680M.
 
+## A lighter gap guard (6, 5, 4 px against 8): measured, left at 8 (2026-12-21)
+
+**Why it was looked at.** On bare shiny metal a small feature has depth in only part of its pixels (a nut on
+Scan 8: 55 to 67 %), and the gap guard drops depth within 8 px of every pixel without depth, so most of the nut
+goes. In the mesh-detail study of 2026-12-20, halving the guard brought one nut's height at 0.5 mm cells and 100
+frames from 2.8 to 5.0 mm. The question was whether `gap_guard_px` could be lighter everywhere.
+
+**How.** Processor only. Simulated scenes: the scorecard's own job and judge on its cached GPU-matcher depth,
+true poses, seed 0, the same depth and poses in every column; the confidence model's numpy twin reproduces the
+GPU run (hole plate 120 mm up at 8 px: part p95 1.2440263 against 1.2440240 mm). Stray = mesh vertices more than
+1 / 2 mm from the true surface, as in SR3b. No engine file was changed.
+
+| scene | measure | 8 px | 6 px | 5 px | 4 px |
+|---|---|---|---|---|---|
+| car panel, 200 frames | Ø25 hole error mm | -1.35 | -3.36 | -4.13 | -5.34 |
+| | part p95 mm | 2.33 | 2.81 | 3.05 | 3.34 |
+| | share past the free edge | .084 | .092 | .097 | .103 |
+| | stray >1 / >2 mm | 6980 / 4741 | 8014 / 5597 | 8556 / 6015 | 9472 / 6710 |
+| hole plate 120 mm up | Ø25 / bore error mm | -1.51 / -0.49 | -0.74 / -0.45 | -0.88 / -0.31 | -1.03 / -0.30 |
+| | part p95 mm | 1.24 | 1.36 | 1.48 | 1.78 |
+| | stray >1 / >2 mm | 3198 / 209 | 3626 / 412 | 3987 / 600 | 4610 / 997 |
+| hole plate 10 mm up | Ø25 / Ø10 / bore error mm | +0.07 / +0.57 / -0.51 | +0.57 / +0.33 / -0.34 | +0.54 / +0.23 / -0.26 | +0.48 / +0.12 / -0.21 |
+| | part p95 mm; stray >1 / >2 mm | 1.65; 2481 / 938 | 1.94; 2654 / 1044 | 1.94; 2827 / 1144 | 1.95; 3130 / 1323 |
+| bracket, 240 frames | part median / p95 mm | .062 / .419 | .063 / .412 | .064 / .409 | .067 / .405 |
+| | shaft radius error mm; covered within 0.5 mm | -.16; .922 | -.13; .929 | -.11; .930 | -.08; .933 |
+| standing walls | 0.5 / 1 / 2 mm wall error mm | .79 / .53 / .35 | .64 / .53 / .24 | .45 / .47 / .18 | .25 / .34 / .12 |
+| | wall covered within 0.5 mm (0.5 / 1 / 2) | .65 / .68 / .74 | .82 / .79 / .90 | .85 / .86 / .95 | .85 / .92 / .97 |
+| SR3b pin scene (30 frames, processor matcher) | stray >1 / >2 mm | 2597 / 744 | 3538 / 1231 | 4189 / 1664 | 5323 / 2476 |
+| | Ø3 pin read as mm | 4.58 | 4.31 | 4.00 | 3.16 |
+
+**Real scans** (Scan 8 and the piston of 2026-12-19; processor-matched depth of the about 300 frames that see
+each feature, 1 mm cells, Make mesh's poses and mended calibration; no truth, the columns are compared with each
+other):
+
+| feature | measure | 8 px | 6 px | 5 px | 4 px |
+|---|---|---|---|---|---|
+| piston pin-boss hole | hole area mm² (the scan's own mesh: 94) | 96.4 | 83.0 | 80.4 | 77.2 |
+| nut B, Scan 8 | step mm (the scan's own mesh: 5.5) | 3.78 | 4.02 | 3.95 | 4.41 |
+| | loose surface mm² | 214 | 334 | 449 | 423 |
+| nut D, Scan 8 | step mm | 4.58 | 4.50 | 4.42 | 4.50 |
+| | loose surface mm² | 765 | 967 | 1108 | 1139 |
+| hole C, Scan 8 | hole area mm² | 44.7 | 49.1 | 51.7 | 53.2 |
+| stud A, Scan 8 | radius mm (about 3.1 true) | 3.41 | 3.35 | 3.32 | 3.26 |
+
+**Verdict: left at 8.** A lighter guard is better on standing walls (thinner, closer, more covered; nothing
+thinned or vanished), slightly on the bracket and on the pin's size (Scan 8's hole C also opens further, with no truth to say
+which is right). It is worse on the car
+panel (the Ø25 hole closes by a further 2.0 to 4.0 mm, p95 +0.5 to +1.0 mm, more fill past the free edge), on
+both hole plates' p95 and stray vertices, on the pin scene's stray vertices (+36 to +105 %, SR3b's warning) and
+on the real piston's hole, which closes by 14 to 20 %. The nut that prompted it gains 0.2 to 0.6 mm at 1 mm
+cells and the second nut nothing, with up to twice the loose pieces. Not better or the same on every scene, so
+by E-D1 the default stays.
+
+**Two rules that would lighten it only in places, both rejected.** By the size of the gap: on the real crops 60
+to 82 % of the depth lies within 8 px of a gap, and over half of what the guard drops comes from gaps larger than
+3000 px (shiny metal is one large gap with islands of depth), so a size limit cannot tell a nut from a hole. By
+the matcher's own sigma (drop within 4 px as now, from 4 to 8 px only where sigma, its factor beside gaps taken
+out, is 0.3 or 0.5 mm or more; a prototype outside the engine): on the simulated scenes it keeps almost no fill,
+but the real piston's hole still closes (82 mm²) and nut B's step gets lower (3.62 mm).
+
+**Not measured:** tracked poses, seeds 1 to 4, the dark and speckled scenes, the sheet, the 0.5 mm plate, the
+SR3b tab scenes; the real features at 0.5 mm cells and on the card's depth. With three scenes clearly worse at
+true poses on one seed the rest of the grid was not run. A small feature's height on bare metal has to come from
+elsewhere: finer cells where the detail is, or more frames on it.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
