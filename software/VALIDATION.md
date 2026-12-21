@@ -12290,6 +12290,76 @@ SR3b tab scenes; the real features at 0.5 mm cells and on the card's depth. With
 true poses on one seed the rest of the grid was not run. A small feature's height on bare metal has to come from
 elsewhere: finer cells where the detail is, or more frames on it.
 
+## Finer mesh cells only where the small detail is: built, measured, not adopted, not in the tree (2026-12-21)
+
+**Why it was looked at.** The mesh-detail study of 2026-12-20 put the 1 mm mesh cell first among the reasons small
+features come out soft: with the same frames and poses at 0.5 mm, Scan 8's hole C read 72 instead of 46 mm² and
+the piston's ring groove 2.26 instead of 1.54 mm deep. The whole scan at 0.5 mm costs 3.6 times the fusion time
+and 7.6 times the model's memory (measured here: 645 s and 4,921 MB against 180 s and 648 MB on the hole plate),
+adds 100 to 400 loose pieces on each real 30 mm crop, loses the Ø3 pin and reads the 2 mm wall 0.09 mm too thin.
+So: 0.5 mm only where small holes, grooves, steps and studs are (found on the 1 mm mesh: open loops up to 60 mm
+round and sharp turns of the normals; 23 to 41 % of the surface on the simulated scenes, all of every bare-metal
+crop), in two ways.
+
+**How.** Processor only, the scorecard's cached matcher depth and judge, true poses, seed 0, the 8 px gap guard;
+the real features are 30 mm crops of processor depth (about 300 frames each) of Scan 8 and the piston of
+2026-12-19, with no truth. Stray = surface area more than 1 / 2 mm from the true surface (mm²).
+
+**Way 1, the surface swapped** (a new `fine_detail` module, kept outside the tree: the 0.5 mm model's own surface
+in place of the 1 mm surface in the regions, joined along the border; an opening opens only where the finer model
+saw free space right across). The join holds: no crack, no doubled face, the borders outside the regions the same
+loops, no wall thinner, no more loose pieces on any simulated scene.
+
+**Way 2, the stitch** ("Make only the thin walls finer"'s own `refine_onto`, unchanged, on the same regions and
+the same finer model), as it is and with gates on where a vertex may move (at least 4, 8 or 12 looks of the finer
+model at the crossing; no move within 2 or 4 rings of an open border).
+
+| scene | measure | 1 mm | swap | stitch | stitch, 12 looks and 4 rings |
+|---|---|---|---|---|---|
+| hole plate 120 mm up | Ø25 / bore error mm | -1.51 / -0.49 | -0.43 / +0.13 | not read / +0.31 | -1.54 / +0.31 |
+| | part p95 mm | 1.24 | 0.79 | 1.13 | 1.23 |
+| | stray >1 / >2 | 1562 / 70 | 1574 / 64 | 2439 / 87 | 1621 / 74 |
+| hole plate 10 mm up | Ø25 / Ø10 error mm | +0.07 / +0.57 | +0.39 / -0.03 | +0.21 / +0.05 | +0.21 / +0.05 |
+| | part p95 mm; stray >1 | 1.65; 1139 | 0.51; 1163 | 1.30; 1287 | 1.40; 1163 |
+| car panel, 200 frames | Ø25 error mm | -1.35 | -1.88 | -1.44 | -1.34 |
+| | stray >1 / >2 | 3683 / 2393 | 4307 / 2415 | 5028 / 2705 | 3708 / 2403 |
+| bracket, 240 frames | bosses' radius error mm | -0.30 / -0.22 | -0.30 / -0.22 | -0.44 / -0.36 | -0.40 / -0.52 |
+| | stray >1 | 61 | 62 | 414 | 53 |
+| standing walls | 0.5 / 1 / 2 mm wall error mm | .79 / .53 / .35 | .77 / .35 / .27 | .51 / .25 / .01 | .73 / .50 / .33 |
+| SR3b pin scene | stray >1 | 1246 | 1282 | 7414 | 1553 |
+| piston ring groove (real) | depth mm | 1.54 | 1.56 | 2.21 | 2.11 |
+| Scan 8 hole C (real) | hole area mm² (the scan's own mesh 42.4) | 44.7 | 44.8 | 57.0 | 51.0 |
+| piston pin-boss hole (real) | hole area mm² (the scan's own mesh 94.4) | 96.4 | 97.8 | 102.6 | 97.4 |
+
+**Verdict: neither is adopted and neither is offered; no code went into the tree.**
+
+- **The swap** makes the simulated parts' surface more accurate (p95 1.24 -> 0.79 and 1.65 -> 0.51 mm on the hole
+  plates) but opens no hole the 1 mm model closed: the plate's Ø10 and Ø6 stay closed at 0.5 mm too (72 mm² of
+  surface across the Ø10's 64 mm² disc), because the depth beside the rim of a hole some 18 px wide is dropped by
+  the gap guard and nothing is seen through it. It is a matter of what the depth shows, not of the cell. The Ø25
+  gets worse on two scenes, stray grows on every scene (17 % on the car panel, on its floor, where the 0.5 mm
+  model wanders 1 to 1.5 mm with about 7 looks a vertex), and the real crops stay within a few per cent of 1 mm
+  (on bare metal few pieces can be swapped).
+- **The stitch** is what moves the real features (the groove to 2.21 mm, against 2.27 for the whole scan at
+  0.5 mm), and the walls, but it adds stray on every simulated scene (six times on the pin scene) and makes the
+  bracket's bosses worse. **No gate separates its good moves from its bad ones:** on the hole plate and the car
+  panel the vertices it moved to more than 1 mm from the truth and those it moved from over 0.6 mm to within
+  0.3 mm have the same finer looks (median 5 and 5 to 6), the same sigmas (0.5 and 0.7 mm), the same size of move
+  (0.4 to 0.6 mm) and the same move over combined sigma (0.4 to 0.6, p90 1.2). The best gate (12 looks, 4 rings)
+  brings the panel's stray back but not the hole plate's (+3.8 %) nor the pin scene's (+25 %), worsens the bosses,
+  and gives the walls' gain back (.73 / .50 / .33).
+- **Two cautions on the numbers.** The stitch splits every face of a region in four, and that alone, with every
+  move blocked, already changes vertex-counted measures (the panel's vertex p95 2.33 -> 3.41 with the area-weighted
+  one at 1.14 -> 1.15; the right boss -0.22 -> -0.42), so its cost on those rows is partly a counting effect; judged
+  against that control the best gate still fails on the hole plate, the pin scene and the left boss. And on the
+  real holes a larger area is a change away from the scan's own mesh, not a proven gain: only the groove has a
+  known direction.
+
+**Not measured:** tracked poses, seeds 1 to 4, the graphics card's depth and fusion, whole real scans (crops
+only), the Ø6 (read in no column), an agreement gate (the table of the two groups says it cannot tell them
+apart). The earlier trials of this family: "Fine mesh detail on thin walls only" (2026-11-22) and the lighter gap
+guard above.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
