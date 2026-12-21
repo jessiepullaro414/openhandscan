@@ -12360,6 +12360,95 @@ only), the Ø6 (read in no column), an agreement gate (the table of the two grou
 apart). The earlier trials of this family: "Fine mesh detail on thin walls only" (2026-11-22) and the lighter gap
 guard above.
 
+## A level laser line's depth check has a bound (on by default, 2026-12-21)
+
+**The fault.** A laser point is dropped when it disagrees with its frame's dense depth by more than 4 sigma (1 mm
+at least). Beside a **level** line the dense depth has holes all along the line (the line runs along the
+matcher's search direction), and the sigma model's hole term makes sigma there tens of millimetres: on the pistons
+of 2026-12-16 (161108, graphics card) the median sigma is 28.5 mm on the `horizontal` line and 35 to 37 mm at 3
+to 12 px from it, 11.4 and about 25 mm for `horizontal_2`, against 1.3 and 0.58 mm for the two upright lines. So
+the tolerance was 40 to 150 mm and the check passed nearly anything on a level line: the points of a wrong sheet,
+and reflections. On the processor's path without a sigma map the tolerance is 0.25 % of the depth and was
+already tight.
+
+**The rule** (`ohs.vision.laser.depth_check`'s `cap_mm`, `LaserParams.depth_check_level_mm` = 5.0, `None` = as
+before; Python and the compiled module's `depth_check_capped`). For the points of a level line the tolerance is
+`min(4 sigma, 5 mm x (z / 300 mm)^2)`, never under `depth_check_min_mm`. Upright lines keep 4 sigma: bounding
+them too cost `vertical_2` good points where its depth is wrong near 150 mm. The report's
+`lasers.n_rejected_by_level_bound` counts, per laser, the points that would be in the scan without the bound and
+are not with it (in the frames whose points were added; only when there are any, so a scan it changes nothing
+in keeps its report).
+
+**Why 5 mm** (screened offline on level lines of 161108 and the manifold, graphics card; good = within 1 mm of
+the mesh; tilt = the sheet turned 4 degrees, shift = moved 5 mm):
+
+| bound at 300 mm | good points lost, 161108 / manifold | tilted sheet's points passed | shifted sheet's points passed |
+|---|---|---|---|
+| 3 mm | 1.9 % / 17.1 % | 20 % / 17 % | 0 % / 1 % |
+| **5 mm** | 0.5 % / 8.8 % | 33 % / 31 % | 1 % / 2 % |
+| 8 mm | 0.2 % / 4.2 % | 57 % / 48 % | 3 % / 3 % |
+| 12 mm | 0.2 % / 1.6 % | 78 % / 64 % | 3 % / 12 % |
+
+Rules on sigma alone (a floor, the median, two samples agreeing, the midpoint) barely cut the wrong points; a
+wider ring of samples and "at least 3 samples" only move along the same trade. No bound is free on the manifold:
+its depth beside a level line is itself several millimetres off in places.
+
+**Real scans made again in full, main against the change** (laser points against the scan's own mesh; the mesh,
+the path, the sheet-check decisions and the upright lasers are identical in every pair):
+
+| scan, laser (card) | points | median mm | over 5 mm (*: over 8 mm) | counted by the bound |
+|---|---|---|---|---|
+| 161108 `horizontal` (RTX 3070 Ti) | 291,122 -> 286,897 | 0.50 -> 0.50 | 5.9 % -> 5.0 % | 4,225 |
+| 161108 `horizontal_2` | 587,264 -> 562,303 | 1.17 -> 1.11 | 6.8 % -> 5.2 % | 24,961 |
+| manifold 191005 `horizontal_2` | 724,128 -> 642,197 | 0.57 -> 0.53 | 3.5 % -> 0.9 % | 81,931 |
+| Scan 10 (102258) `horizontal_2` | 859,494 -> 749,180 | 1.33 -> 1.18 | 7.2 % -> 4.4 % | 110,314 |
+| piston 190551 `horizontal` (Radeon 680M) | 140,980 -> 140,333 | 0.48 -> 0.48 | 0.1 % -> 0.0 % * | 647 |
+| piston 190551 `horizontal_2` | 1,199,604 -> 1,176,769 | 0.43 -> 0.43 | 0.6 % -> 0.2 % * | 22,835 |
+| 160348 `horizontal` | 183,041 -> 182,753 | 0.48 -> 0.48 | 0.0 % -> 0.0 % * | 288 |
+| 160348 `horizontal_2` | 754,788 -> 646,586 | 1.34 -> 1.28 | 10.4 % -> 0.6 % * | 108,202 |
+
+The count equals the points missing in every row. All of a scan's exported points more than 5 mm off its mesh:
+161108 5.9 -> 5.1 %, the manifold 2.6 -> 0.8 %, Scan 10 3.0 -> 1.8 %. On the processor's path the manifold loses
+201 of 442,823 `horizontal_2` points and nothing else changes (no sigma map there).
+
+**A level sheet made wrong on purpose** (`horizontal_2` turned 4 degrees or moved 5 mm; the tied mending as it
+is, the sheet check off; dd7008c, RTX 3070 Ti; all exported points over 2 / over 5 mm from the scan's own mesh):
+
+| scan, fault | without the bound | 5 mm | 8 mm |
+|---|---|---|---|
+| 161108, 4 degrees | 19.8 / 9.1 % | 14.9 / 5.3 % | 17.0 / 6.7 % |
+| 161108, 5 mm | 25.9 / 17.9 % | 15.1 / 8.1 % | 22.7 / 15.1 % |
+| manifold, 4 degrees | 60.9 / 36.4 % | 32.7 / 9.3 % | 41.3 / 16.2 % |
+| manifold, 5 mm | 75.5 / 63.5 % | 18.8 / 3.5 % | 21.9 / 4.5 % |
+
+**Simulator** (scorecard quick set, both paths): every number the same with the bound off, at 5 and at 8 mm.
+
+**Tests.** Guard tests first, seen failing on the old code (`test_vision_laser.py`: the bound itself; a level
+line 8 mm off with a sigma of 60 mm is dropped and an upright one is not; the count with two level sheets, with
+one measured from the right camera, and with the blame case; `test_app_pipeline.py`: the count equals the cloud's
+points without the bound less those with it, for an untracked frame, a held start, a clip plane and a re-lock on
+probation; `test_native_points.py`: the compiled function against Python). The whole suite on the first commit,
+RTX 3070 Ti: 4,992 passed and 3 failed on the card, 4,895 passed and 4 failed on the processor, the failures all
+timing tests run while Make mesh used that PC, each passing alone on main and on the branch. On this PC, from a
+frozen copy of the merged code, on the processor and on the Radeon 680M: `test_vision_laser` 46,
+`test_native_points` 40, `test_sheet_check` 34, `test_selfcal_make_mesh` 9, `test_calib_selfcal` 14,
+`test_app_pipeline` 26 and 4 skipped / 30, `test_app_process_in_turn` 12, `test_track_start` 12,
+`test_scan_health` 9, `test_app_process_unchanged` 3 / skipped by design. The two processor report digests of
+`test_app_process_unchanged` changed because the report's `params.laser` now lists the new setting; path, points
+and meshes are byte-identical.
+
+**Limits.**
+- It takes far-off points out; it corrects no sheet. 160348's `horizontal_2` (0.68 degrees off, under the sheet
+  check's floor) still has 43 % of its points more than 1.5 mm from the mesh.
+- The cost is 2 to 14 % of `horizontal_2`'s points on these scans (4 % on 161108, 11 % on the manifold, 13 % on
+  Scan 10, 2 % on the piston, 14 % on 160348). Their distance to the scan's own mesh says most were off the
+  surface, but that mesh is made from the same stereo depth the check compares with: it is not a ground truth.
+- A sheet turned 4 degrees on the manifold still leaves 9 % of the points over 5 mm.
+- The wrong-sheet runs were on dd7008c and on the graphics card only. On the processor's path 161108 does not
+  track at all, on main or with the change (1 of 2,935 frames; open, not from this change).
+- `lasers.n_rejected_by_depth` keeps its old meaning (dropped by the check in the left picture, in every
+  processed frame); it is not the number of points missing and the new count is not a part of it.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
