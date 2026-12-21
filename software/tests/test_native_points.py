@@ -221,7 +221,8 @@ def test_triangulate_right_directly_and_with_ties(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.parametrize("offset", [None, 3, 9])
 @pytest.mark.parametrize("use_sigma", [False, True])
-def test_depth_check_directly(monkeypatch: pytest.MonkeyPatch, offset, use_sigma: bool) -> None:
+@pytest.mark.parametrize("cap", [None, 5.0, 0.4])
+def test_depth_check_directly(monkeypatch: pytest.MonkeyPatch, offset, use_sigma: bool, cap) -> None:
     rng = np.random.default_rng(4)
     depth, sigma = _depth(4)
     P = np.column_stack([rng.uniform(-200, 200, 4000), rng.uniform(-150, 150, 4000), rng.uniform(200, 380, 4000)])
@@ -231,12 +232,12 @@ def test_depth_check_directly(monkeypatch: pytest.MonkeyPatch, offset, use_sigma
     P[7::29, 2] = 1e-3
     sg = sigma if use_sigma else None
     for k, mn in ((4.0, 1.0), (2.0, 0.3), (0.0, 0.0)):
-        ref, got = _both(monkeypatch, lambda k=k, mn=mn: L.depth_check(P, depth, K, sg, k, mn, offset))
+        ref, got = _both(monkeypatch, lambda k=k, mn=mn: L.depth_check(P, depth, K, sg, k, mn, offset, cap_mm=cap))
         _same(ref, got)
         assert ref.any() and (~ref).any()
     # other map types stay in Python
     for d2 in (depth.astype(np.float64), np.asfortranarray(depth)):
-        ref, got = _both(monkeypatch, lambda d2=d2: L.depth_check(P, d2, K, sg, 4.0, 1.0, offset))
+        ref, got = _both(monkeypatch, lambda d2=d2: L.depth_check(P, d2, K, sg, 4.0, 1.0, offset, cap_mm=cap))
         _same(ref, got)
 
 

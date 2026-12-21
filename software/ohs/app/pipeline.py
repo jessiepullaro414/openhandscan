@@ -1115,6 +1115,9 @@ class FramePipeline:
         self.detail_border_px = int(round(float(p.detail_border_px or 0.0) * self.image_size[0] / NOMINAL_WIDTH))
         #: laser points dropped because they disagree with the frame's dense depth, per line
         self.laser_rejected: dict[str, int] = {}
+        #: of those, the points of a level line the bound of the depth check's tolerance dropped (the check without it
+        #: would have passed them: LaserParams.depth_check_level_mm), per line
+        self.laser_capped: dict[str, int] = {}
         #: when a dict (set by the caller; None: not measured), each frame appends per line the signed
         #: distance of its laser points to the dense depth before the depth check (``laser_points``'s
         #: ``depth_gaps``, :func:`~ohs.vision.laser.depth_gap`): calibration health, FEATURE_PLAN H1
@@ -1701,13 +1704,14 @@ class FramePipeline:
         # laser_triangulate_cpu are the work's own times
         fut_pts = None
         rejected: dict[str, int] = {}
+        capped: dict[str, int] = {}  # of those, what the bound of a level line's depth check dropped (laser_points)
         dropped: dict[str, dict[str, int]] = {}  # what the rules for a sheet left out dropped (laser_points)
         gaps: dict[str, list[np.ndarray]] | None = {} if self.laser_depth_gaps is not None else None
         if futs is not None:
             fut_pts = self._laser_pool.submit(_lines_then_points, futs, partial(
                 laser_points, left_r, right_r, self.K, self.baseline, self._laser_planes, self.laser_params,
                 depth=depth if seen is None else seen, depth_sigma=sigma, rejected=rejected, depth_gaps=gaps,
-                exclude=self._laser_skip, left_out_counts=dropped))
+                exclude=self._laser_skip, left_out_counts=dropped, capped=capped))
 
         ahead_at_ray = False
         if ahead is not None and self.depth_estimator is not None:  # the next frame's depth, while this one is tracked
@@ -1770,6 +1774,8 @@ class FramePipeline:
             lines, lines_r, pts, tim["laser_extract_cpu"], tim["laser_triangulate_cpu"], t_lines = fut_pts.result()
             for name, n in rejected.items():
                 self.laser_rejected[name] = self.laser_rejected.get(name, 0) + n
+            for name, n in capped.items():
+                self.laser_capped[name] = self.laser_capped.get(name, 0) + n
             self._add_left_out_counts(dropped)
             if gaps and self.laser_depth_gaps is not None:
                 for name, arrs in gaps.items():
@@ -2784,6 +2790,7 @@ class FramePipeline:
             self.markers.reset()
         self.cloud.clear()
         self.laser_rejected = {}
+        self.laser_capped = {}
         for entry in self.planes_left_out.values():
             entry.update(dict.fromkeys(LEFT_OUT_COUNTS, 0))
         if self.laser_depth_gaps is not None:

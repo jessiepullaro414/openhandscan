@@ -177,6 +177,16 @@ fn np_max(a: f64, b: f64) -> f64 {
     }
 }
 
+fn np_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
 /// `depth_check`: `p` (N,3) in frame C, `depth` (h,w) float32, `sigma` the same or None, the five sample offsets
 /// `o`. `rel` is `DEPTH_SIGMA_REL`. Where there is no depth map around a point it passes.
 #[allow(clippy::too_many_arguments)]
@@ -192,6 +202,25 @@ pub fn depth_check(
     o: i64,
     rel: f64,
 ) -> Vec<bool> {
+    depth_check_capped(p, depth, sigma, h, w, k, kk, min_mm, o, rel, None)
+}
+
+/// `depth_check` with the tolerance bounded to `max(min_mm, cap_mm (z / at_mm)^2)` at the point's depth `z`
+/// (`cap`: `Some((cap_mm, at_mm))`; `ohs.vision.laser.depth_check`'s `cap_mm`, a level line's points).
+#[allow(clippy::too_many_arguments)]
+pub fn depth_check_capped(
+    p: &[f64],
+    depth: &[f32],
+    sigma: Option<&[f32]>,
+    h: usize,
+    w: usize,
+    k: &[f64; 5],
+    kk: f64,
+    min_mm: f64,
+    o: i64,
+    rel: f64,
+    cap: Option<(f64, f64)>,
+) -> Vec<bool> {
     let [f, s, cx, fy, cy] = *k;
     let n = p.len() / 3;
     let mut ok = vec![true; n];
@@ -202,6 +231,10 @@ pub fn depth_check(
         }
         let u = (f * px / pz + s * py / pz + cx).round_ties_even() as i64;
         let v = (fy * py / pz + cy).round_ties_even() as i64;
+        let bound = cap.map(|(c, at)| {
+            let q = pz / at;
+            np_max(min_mm, c * (q * q))
+        });
         let (mut seen, mut agree) = (false, false);
         for (du, dv) in [(0, 0), (0, -o), (0, o), (-o, 0), (o, 0)] {
             let (uu, vv) = (u.saturating_add(du), v.saturating_add(dv));
@@ -215,7 +248,10 @@ pub fn depth_check(
                     Some(sm) => sm[at] as f64,
                     None => rel * d,
                 };
-                let tol = np_max(min_mm, kk * sg);
+                let mut tol = np_max(min_mm, kk * sg);
+                if let Some(bd) = bound {
+                    tol = np_min(tol, bd);
+                }
                 seen = true;
                 if (pz - d).abs() <= tol {
                     agree = true;

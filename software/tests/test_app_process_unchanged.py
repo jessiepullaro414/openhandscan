@@ -56,14 +56,14 @@ REFERENCE = {
         "laser_points": 4687, "laser_points.ply": "4a865a9e2e1acbff4dbf2045541db05cdca20c2f9270700f34bb29a76549ceba",
         "mesh_vertices": 80221, "mesh.ply": "3856a7677c0a6033e6873498c3423708a1be34ed35aa87b720c7bcf5b4d36acd",
         "mesh.stl": "3856a7677c0a6033e6873498c3423708a1be34ed35aa87b720c7bcf5b4d36acd", "tracked": 8,
-        "report": "8d8a1e0d58982c89fcf1ca36c5745c9400fed5d7e10ac828f2012ffb4c37c8b3",
+        "report": "21cc3ac95e8a26994329c95fb745915a7895ccb61da4879b2a630f8636afa6e9",
         "files": ["laser_lines.npz", "laser_points.ply", "mesh.ply", "mesh.stl", "report.json", "trajectory.csv"],
     },
     "every_2nd_from_1": {
         "trajectory_rows": 4, "trajectory.csv": "538e2544f05df6eb0d453b23381ed100e5de9cfa79988710dc1cd176295674ca",
         "laser_points": 2327, "laser_points.ply": "ea9039f60e8bd0ddfed8b71fca703ab0cfab16334b7c8ce8b6fbd2b6b191a75e",
         "mesh_vertices": 71618, "mesh.ply": "7c41852b7bb3249d6269445caea8a9ff1b3223d16e20c017ead6b8c09b34ffa4",
-        "mesh.stl": None, "tracked": 4, "report": "793d514a1be86f6477a92efbc20dabb9e8aec8bc40cccc7cfefb9465be5d6312",
+        "mesh.stl": None, "tracked": 4, "report": "8039f7c83f7f8a0e01c617c82123d5abb6435198a66ef2fd8c20566da2c72707",
         "files": ["laser_lines.npz", "laser_points.ply", "mesh.ply", "report.json", "trajectory.csv"],
     },
 }
