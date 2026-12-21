@@ -566,10 +566,46 @@ fn depth_check<'py>(
     Ok(ok.into_pyarray(py))
 }
 
+/// `ohs.vision.laser.depth_check` with `cap_mm` (its tolerance bounded to `max(min_mm, cap_mm (z / at_mm)^2)`).
+#[pyfunction]
+#[pyo3(signature = (p, depth, sigma, k, kk, min_mm, o, rel, cap_mm, at_mm))]
+#[allow(clippy::too_many_arguments)]
+fn depth_check_capped<'py>(
+    py: Python<'py>,
+    p: PyReadonlyArray2<'py, f64>,
+    depth: PyReadonlyArray2<'py, f32>,
+    sigma: Option<PyReadonlyArray2<'py, f32>>,
+    k: PyReadonlyArray1<'py, f64>,
+    kk: f64,
+    min_mm: f64,
+    o: i64,
+    rel: f64,
+    cap_mm: f64,
+    at_mm: f64,
+) -> PyResult<Bound<'py, PyArray1<bool>>> {
+    let k = k5(k.as_slice().map_err(|_| PyValueError::new_err("k is not contiguous"))?)?;
+    let p = flat(&p, 3, "p")?;
+    let (h, w) = (depth.shape()[0], depth.shape()[1]);
+    let dep = depth.as_slice().map_err(|_| PyValueError::new_err("depth is not contiguous"))?;
+    let sig = match &sigma {
+        Some(s) => {
+            if s.shape() != [h, w] {
+                return Err(PyValueError::new_err("sigma and depth differ in shape"));
+            }
+            Some(s.as_slice().map_err(|_| PyValueError::new_err("sigma is not contiguous"))?)
+        }
+        None => None,
+    };
+    let cap = Some((cap_mm, at_mm));
+    let ok = py.allow_threads(|| points::depth_check_capped(p, dep, sig, h, w, &k, kk, min_mm, o, rel, cap));
+    Ok(ok.into_pyarray(py))
+}
+
 fn register_points(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stereo_residual, m)?)?;
     m.add_function(wrap_pyfunction!(right_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(right_finish, m)?)?;
     m.add_function(wrap_pyfunction!(depth_check, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_check_capped, m)?)?;
     Ok(())
 }
