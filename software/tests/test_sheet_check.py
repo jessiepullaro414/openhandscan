@@ -415,3 +415,103 @@ def test_the_provisional_relabel_leaves_a_right_neighbour_its_pixels(rec, true, 
     assert n_right > 100 and abs(n_mended - n_right) <= 0.02 * n_right, (n_right, n_mended)
     off = off_true_sheet(mended["horizontal"], true.lasers["horizontal"])
     assert float(np.median(off)) < 0.15
+
+
+# --------------------------------------------------------------------------- a starved sheet: fitted from its line in
+# both pictures (the piston of 12-19: the stored upright sheet 0.49 deg and 2.7 mm off, its line given to no laser)
+
+
+def moved(calib, name, deg, mm):
+    """``calib`` with the sheet ``name`` turned by ``deg`` (as :func:`turned`) and shifted ``mm`` along its normal."""
+    c = turned(calib, name, deg)
+    pl = c.lasers[name]
+    return replace(c, lasers={**c.lasers, name: LaserPlane(name, pl.normal,
+                                                           float(pl.d) - mm * float(np.linalg.norm(pl.normal)))})
+
+
+def test_a_starved_upright_sheet_gets_its_line_back(rec, true, tmp_path):
+    """The guard: ``vertical`` stored 0.5 deg and 2.7 mm off, ``vertical_2`` right, the two lines crossing. Without the
+    check that laser gets (almost) no points; with it, the sheet is fitted from its line in both pictures and its points
+    lie on the true sheet; ``vertical_2`` loses none."""
+    stored = replace(moved(true, "vertical", 0.5, 2.7), id="stored-one")
+    _, off = make_mesh(rec, tmp_path / "off", stored, replace(PARAMS, sheet_check=False))
+    assert len(off.get("vertical", ())) < 50, len(off.get("vertical", ()))
+    rep, on = make_mesh(rec, tmp_path / "on", stored)
+    sc = rep["self_calibration"]["sheet_check"]
+    s = sc["sheets"]["vertical"]
+    assert sc["replaced"] == ["vertical"], s
+    assert "paired" in s and sc["starved"]["vertical"]["labelled"] < 50  # judged on its line in both pictures
+    assert sc["starved"]["vertical"]["points"]["after"]["vertical"] > 1000
+    pts = on["vertical"]
+    assert len(pts) > 500 and float(np.median(off_true_sheet(pts, true.lasers["vertical"]))) < 0.15
+    assert len(on["vertical_2"]) >= len(off["vertical_2"])
+    assert all("paired" not in t for n, t in sc["sheets"].items() if n != "vertical")
+    assert mended_words(rep).startswith("The Vertical laser was 0.5 degrees and 2."), mended_words(rep)
+
+
+def test_a_starved_sheets_left_over_line_that_is_another_lasers_is_not_taken(rec, true):
+    """``vertical`` stored 2 deg from ``vertical_2``'s sheet: its own line goes to no laser, and the left-over line near
+    its stored sheet is ``vertical_2``'s (taken by neither stored sheet: both fit it). Not replaced."""
+    v2 = turned(true, "vertical_2", 2.0).lasers["vertical_2"]
+    cal = replace(true, lasers={**true.lasers, "vertical": LaserPlane("vertical", v2.normal, v2.d)})
+    out, rep = selfcal_check(rec, cal)
+    assert rep["replaced"] == [] and out is cal, {n: s["why"] for n, s in rep["sheets"].items()}
+    info = (rep.get("starved") or {}).get("vertical")
+    assert info is not None and "why" in info, rep.get("starved")  # the starved way ran, and stopped before the judge
+    assert info["why"].endswith("left as it is") or "not one sheet's fault" in info["why"], info
+
+
+@pytest.fixture(scope="module")
+def rec_two(tmp_path_factory):
+    return scan_recording(tmp_path_factory.mktemp("sheets2") / "rec", n_frames=24, fps=3.0, seed=3, lasers=2,
+                          depth_every=0)
+
+
+def test_a_laser_not_in_view_is_left_alone(rec_two, true):
+    """A four-laser calibration on a scan where the second pair is not lit: their sheets get nothing, and nothing is
+    left over for them either. Nothing replaced, no words."""
+    two = RecordingReader(rec_two).calibration()
+    cal = replace(two, lasers={**true.lasers, **two.lasers})
+    out, rep = selfcal_check(rec_two, cal)
+    assert out is cal and rep["replaced"] == [], {n: s["why"] for n, s in rep["sheets"].items()}
+    assert "vertical_2" not in (rep.get("starved") or {}) or "why" in rep["starved"]["vertical_2"]
+    assert mended_words({"self_calibration": {"used": False, "sheet_check": rep}}) is None
+
+
+@pytest.mark.parametrize("case", ["sideways 5 px", "baseline x1.10"])
+def test_a_biased_depth_starves_both_upright_sheets_and_replaces_neither(rec, true, case):
+    """With the stereo depth off, the scan's own labels starve both upright sheets: not one sheet's fault, so neither
+    takes the way through the line in both pictures. Nothing replaced."""
+    from test_calib_selfcal import PX, wrong
+
+    cal = wrong(true, turn=(0.0, -PX * 5.0, 0.0)) if case.startswith("sideways") else baseline_scaled(true, 1.10)
+    out, rep = selfcal_check(rec, cal)
+    assert {"vertical", "vertical_2"} <= set(rep.get("starved") or {}), rep.get("starved")
+    assert all("not one sheet's fault" in rep["starved"][n]["why"] for n in ("vertical", "vertical_2"))
+    assert out is cal and rep["replaced"] == [], {n: s["why"] for n, s in rep["sheets"].items()}
+    assert all("paired" not in s for s in rep["sheets"].values())
+
+
+def test_with_one_sheet_in_its_family_the_starved_way_cannot_run(rec_two):
+    """A two-laser scanner, its upright sheet stored 0.5 deg and 2.7 mm off: starved, but no other upright sheet shows
+    that the stereo depth is right, so the way through the line in both pictures is not taken; the report says why."""
+    two = RecordingReader(rec_two).calibration()
+    cal = moved(two, "vertical", 0.5, 2.7)
+    out, rep = selfcal_check(rec_two, cal)
+    info = rep["starved"]["vertical"]
+    assert "only one sheet in its family" in info["why"], info
+    assert "paired" not in rep["sheets"]["vertical"] and "fitted_from" not in info
+
+
+def test_a_cancel_during_the_starved_part_comes_out(rec, true):
+    """The starved part has its share of the progress and stops on a cancel like the rest."""
+    from ohs.calib.sheetfit import SAMPLES_SHARE, check_sheets
+
+    said = []
+    with pytest.raises(InterruptedError):
+        check_sheets(RecordingReader(rec), moved(true, "vertical", 0.5, 2.7), PIPE, None,
+                     cancelled=lambda: bool(said) and said[-1] >= SAMPLES_SHARE, progress=said.append)
+    assert said[-1] == pytest.approx(SAMPLES_SHARE) and max(said) < 1.0
+    done = []
+    check_sheets(RecordingReader(rec), moved(true, "vertical", 0.5, 2.7), PIPE, None, progress=done.append)
+    assert done[-1] == 1.0 and any(SAMPLES_SHARE < x < 1.0 for x in done) and done == sorted(done)

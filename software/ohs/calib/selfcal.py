@@ -123,6 +123,11 @@ class SelfCalParams:
     #: the report's finding that every well-founded sheet asks for one disparity error: at least this far from zero
     #: and this close to each other (px)
     sheet_offset_finding_px: float = 0.5
+    #: a sheet the scan's own labels starve: fewer of its family's line pixels than this share of those that go to no
+    #: laser (and at least ``sheet_min_points`` of those); it is fitted from its line in both pictures
+    sheet_starved_share: float = 0.1
+    #: that fit: its line pixels pass the second camera's check this many times as often as with the sheet as it is
+    sheet_stereo_gain: float = 4.0
 
 
 @dataclass

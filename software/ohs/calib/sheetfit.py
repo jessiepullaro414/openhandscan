@@ -35,6 +35,25 @@ floor (not only with those that pass every rule: a sheet far off first gets only
 the true one, too few and too alike to pass); every rule is then judged on the second fit. A sheet left out because
 it passes too near the camera that would measure it is fitted too, and measures again if its fitted
 sheet can. No sheet and no point is dropped by this.
+
+**A starved sheet** (:func:`starved_sheets`): the scan's own labels (its tolerance, without the dense-depth check) give
+it fewer than ``sheet_starved_share`` of the line pixels of its family that go to no laser, with at least
+``sheet_min_points`` of those (the piston of 2026-12-19: ``vertical`` 61 of 24,416), while another sheet of the family
+is not starved (when all are, the fault is not one sheet's: the stereo depth or the whole calibration may be off, and
+the depth beside the line decides as for any sheet). Its own line is then labelled to no
+sheet, so the depth beside the line may hold no fit of it (the few pixels it gets are another line's). For an upright
+family the line is found in both pictures instead: each left segment that went to no laser paired with each right
+segment on the rows they share (:func:`_pair_candidates`), and the sheet on which the most left segments have a partner,
+each counted once, searched only within the caps of the stored sheet (:func:`_pair_fit`: where two lines of the family
+cross, a left line paired with the other's right one lies near a sheet through the line where the two sheets meet, far
+from either). That sheet labels the pixels again (if the depth beside the line has no fit of its own), and the sheet is
+judged as any (:func:`_decide_starved`) with B taken for the whole family, plus its line pixels passing the second
+camera's check with the fitted sheet on frames the fit did not see. A level line cannot be paired by row: a starved
+level sheet is left as it is. With one sheet in a family (a two-laser scanner, or the other laser of the family not
+lit: then both are starved) this way cannot run, since no other sheet shows that the stereo depth is right; the old
+path decides, and the report says so. The search window is the general cap (:data:`MAX_TURN_DEG`,
+:data:`MAX_SHIFT_MM`): on a scanner whose two sheets of a family are less than about 20 degrees apart, the false cross
+sheet could fall inside it (this scanner's upright sheets are 39 to 40 degrees apart). Where nothing is starved only the count runs, and the result is as before.
 """
 
 from __future__ import annotations
@@ -114,6 +133,8 @@ def _offset_depth(ray: np.ndarray, dz: np.ndarray, c: float | np.ndarray, fB: fl
         return np.where(disp2 > 0, fB / disp2, np.nan)
 
 
+#: the share of :func:`check_sheets`' progress the pictures take (the starved sheets' judge the rest)
+SAMPLES_SHARE = 0.9
 MAX_SCALE = 0.15  # the depth scale error B may take (a baseline or focal length off by up to 15 %)
 
 
@@ -240,6 +261,7 @@ def _samples(reader: Any, calib: ScannerCalibration, pipeline: Any, p: Any, canc
         est.params = replace(dp, flip_average=est.backend == "cpu" and s_eff >= CPU_DEFAULTS_MIN_SCALE)
     backend, flip = est.backend, bool(est.params.flip_average)
     out: dict[int, dict] = {}
+    segs: dict[int, dict] = {}  # the lines' segment labels in both pictures (the starved sheets' pairing)
     try:
         for k, pos in enumerate(lit):
             if cancelled is not None and cancelled():
@@ -253,6 +275,7 @@ def _samples(reader: Any, calib: ScannerCalibration, pipeline: Any, p: Any, canc
                 uv, uv_r = ll.get(fam), lr.get(fam)
                 if len(uv) >= 20:
                     got[fam] = (uv, uv_r, _beside(depth, uv, fam == "vertical", offs))
+                    segs.setdefault(int(pos), {})[fam] = (ll.segments(fam), lr.segments(fam))
             out[int(pos)] = got
             if progress is not None:
                 progress((k + 1) / len(lit))
@@ -262,17 +285,19 @@ def _samples(reader: Any, calib: ScannerCalibration, pipeline: Any, p: Any, canc
         del est
         gc.collect()
     ctx = {"K": rect.K, "B": float(rect.baseline), "lp": lp, "planes": planes, "width": int(rect.image_size[0]),
-           "backend": backend, "flip_average": flip}
+           "backend": backend, "flip_average": flip, "segs": segs}
     return ctx, out
 
 
-def _labels(samples: dict, planes: dict[str, LaserPlane], ctx: dict, p: Any) -> dict:
+def _labels(samples: dict, planes: dict[str, LaserPlane], ctx: dict, p: Any, engine: bool = False) -> dict:
     """``{frame: {family: label}}``: which sheet each left line pixel is on, by the engine's own rule
     (:func:`ohs.vision.laser.assign_planes` with the right picture; the tolerance of the tied mending, so that a line
-    far off is still taken for its sheet), the sheets that cannot measure taking part as in a scan."""
+    far off is still taken for its sheet), the sheets that cannot measure taking part as in a scan. ``engine``: with the
+    scan's own tolerance instead (what the pass gives each laser, without its dense-depth check)."""
     from ohs.vision.laser import assign_planes, measuring_planes, plane_family  # noqa: PLC0415
 
-    lp = replace(ctx["lp"], stereo_tol_px=max(float(p.assign_tol_px), float(ctx["lp"].stereo_tol_px)))
+    lp = ctx["lp"] if engine else replace(ctx["lp"], stereo_tol_px=max(float(p.assign_tol_px),
+                                                                        float(ctx["lp"].stereo_tol_px)))
     _, left_out = measuring_planes(planes, ctx["B"], lp, right_image=bool(lp.stereo_check))
     fams = {fam: [m for m in planes if plane_family(planes[m]) == fam] for fam in ("vertical", "horizontal")}
     out: dict[int, dict] = {}
@@ -320,9 +345,9 @@ def _fit(ray: np.ndarray, dz: np.ndarray, frame: np.ndarray, inlier_mm: float, m
     return n, d, X[inl], fr[inl]
 
 
-def _better(after: float, before: float, p: Any) -> bool:
+def _better(after: float, before: float, p: Any, margin_mm: float | None = None) -> bool:
     return bool(np.isfinite(after) and np.isfinite(before) and after <= p.sheet_gain * before
-                and before - after >= p.sheet_gain_mm)
+                and before - after >= (p.sheet_gain_mm if margin_mm is None else margin_mm))
 
 
 def other_line(name: str, got: tuple, planes: dict[str, LaserPlane], every: dict) -> str | None:
@@ -350,6 +375,312 @@ def other_line(name: str, got: tuple, planes: dict[str, LaserPlane], every: dict
     return None
 
 
+# --------------------------------------------------------------------------- starved sheets: the line in both pictures
+
+
+def starved_sheets(labels: dict, planes: dict[str, LaserPlane], p: Any) -> dict[str, dict]:
+    """``{laser: {"labelled", "unlabelled"}}`` for each sheet that the scan's own labels (``labels``, with the engine's
+    tolerance) give far fewer pixels than its family leaves to no laser: fewer than ``p.sheet_starved_share`` of them,
+    with at least ``p.sheet_min_points`` left over. Such a sheet cannot be fitted from the depth beside its line (it gets
+    hardly any line), only from the line itself."""
+    from ohs.vision.laser import plane_family  # noqa: PLC0415
+
+    count: dict[str, int] = {n: 0 for n in planes}
+    none: dict[str, int] = {}
+    for got in labels.values():
+        for fam, lab in got.items():
+            none[fam] = none.get(fam, 0) + int((lab == "").sum())
+            for n in planes:
+                if plane_family(planes[n]) == fam:
+                    count[n] += int((lab == n).sum())
+    out = {}
+    for n, pl in planes.items():
+        left = none.get(plane_family(pl), 0)
+        if left >= p.sheet_min_points and count[n] < p.sheet_starved_share * left:
+            out[n] = {"labelled": count[n], "unlabelled": left}
+    return out
+
+
+def _pair_candidates(samples: dict, segs: dict, labels: dict, fam: str, ctx: dict, frames: Any) -> list[dict]:
+    """Each left segment of ``fam`` whose pixels mostly went to no laser, paired with each right segment on the rows
+    they share (an upright line has one point per row in each picture): ``{frame, left, right, X}`` with ``X`` the
+    points by their disparity (frame C), within the scan's depth range. A segment is on one line; which right segment
+    is its own is left to :func:`_pair_fit` (the one whose points lie on one sheet with the other frames')."""
+    K, B, lp = ctx["K"], ctx["B"], ctx["lp"]
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    min_rows = max(15, int(round(30 * ctx["width"] / 1280.0)))
+    out = []
+    for f in frames:
+        got, sg, lab = samples.get(f, {}).get(fam), segs.get(f, {}).get(fam), labels.get(f, {}).get(fam)
+        if got is None or sg is None or lab is None:
+            continue
+        uv, uv_r, _ = got
+        sl, sr = sg
+        for a in np.unique(sl):
+            ml = sl == a
+            if (lab[ml] == "").mean() < 0.5:
+                continue
+            rl, il = np.unique(np.rint(uv[ml, 1]).astype(np.int64), return_index=True)
+            ul = uv[ml, 0][il]
+            for b in np.unique(sr):
+                mr = sr == b
+                rr, ir = np.unique(np.rint(uv_r[mr, 1]).astype(np.int64), return_index=True)
+                rows, ja, jb = np.intersect1d(rl, rr, return_indices=True)
+                if len(rows) < min_rows:
+                    continue
+                disp = ul[ja] - uv_r[mr, 0][ir][jb]
+                if (disp <= 0).any():
+                    continue
+                Z = fx * B / disp
+                keep = (Z >= lp.min_depth_mm) & (Z <= lp.max_depth_mm)
+                if keep.sum() < min_rows:
+                    continue
+                Z, u, v = Z[keep], ul[ja][keep], rows[keep].astype(np.float64)
+                out.append({"frame": int(f), "left": int(a), "right": int(b),
+                            "X": np.stack([(u - cx) * Z / fx, (v - cy) * Z / fy, Z], axis=1)})
+    return out
+
+
+def _pair_fit(cands: list[dict], inlier_mm: float, near: LaserPlane, seed: int = 0, tries: int = 1000
+              ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray] | None:
+    """``(normal, d, inlier points, their frames)``: the sheet on which the most left segments have a right partner,
+    each left segment counted once (by its best partner), from three points of two segments of different frames
+    (a segment's own points lie on a line: a pairing alone shows no sheet; a wrong pairing is on no sheet that the
+    other frames share). Then each left segment keeps its best partner (more than half its points on the sheet; a right
+    segment of a frame goes to one left segment), and :func:`fit_sheet` on their points. None without such a sheet.
+    Only sheets within :data:`MAX_TURN_DEG` and :data:`MAX_SHIFT_MM` of ``near`` (the laser's calibrated sheet) are
+    tried: where two lines of one family cross, a left line paired with the other line's right one lies near a sheet
+    too (through the line where the two sheets meet), and that one gathers both lines' segments; it is far from either
+    laser's sheet."""
+    if len(cands) < 2 or len({c["frame"] for c in cands}) < 2:
+        return None
+    rng = np.random.default_rng(seed)
+    groups = sorted({(c["frame"], c["left"]) for c in cands})
+    gi = {g: i for i, g in enumerate(groups)}
+    sub = [c["X"][np.unique(np.linspace(0, len(c["X"]) - 1, 60).round().astype(int))] for c in cands]
+    Xs = np.vstack(sub)
+    cid = np.concatenate([np.full(len(x), i) for i, x in enumerate(sub)])
+    grp = np.array([gi[(c["frame"], c["left"])] for c in cands])
+    size = np.array([len(x) for x in sub])
+    frames = np.array([c["frame"] for c in cands])
+    best, most = None, -1
+    for _ in range(tries):
+        i = int(rng.integers(len(cands)))
+        others = np.flatnonzero(frames != frames[i])
+        j = int(others[rng.integers(len(others))])
+        a, b = sub[i][rng.choice(len(sub[i]), 2, replace=False)]
+        c = sub[j][rng.integers(len(sub[j]))]
+        n = np.cross(b - a, c - a)
+        nn = float(np.linalg.norm(n))
+        if nn < 1e-9:
+            continue
+        n = n / nn
+        turn, shift = sheet_change(near, n, -float(n @ a), (a + b + c) / 3.0)
+        if turn > MAX_TURN_DEG or abs(shift) > MAX_SHIFT_MM:
+            continue
+        cnt = np.bincount(cid[np.abs(Xs @ n - n @ a) < inlier_mm], minlength=len(cands))
+        score = np.zeros(len(groups))
+        np.maximum.at(score, grp, cnt)
+        if score.sum() > most:
+            best, most = (n, -float(n @ a), cnt), float(score.sum())
+    if best is None:
+        return None
+    n, d, cnt = best
+    share = cnt / size
+    chosen: dict[tuple, int] = {}  # (frame, left) -> candidate
+    for k in np.argsort(-cnt, kind="stable"):
+        g = (cands[k]["frame"], cands[k]["left"])
+        if share[k] <= 0.5 or g in chosen:
+            continue
+        if any(cands[q]["frame"] == cands[k]["frame"] and cands[q]["right"] == cands[k]["right"] for q in chosen.values()):
+            continue
+        chosen[g] = int(k)
+    if not chosen:
+        return None
+    X = np.vstack([cands[k]["X"] for k in chosen.values()])
+    F = np.concatenate([np.full(len(cands[k]["X"]), cands[k]["frame"]) for k in chosen.values()])
+    got = fit_sheet(X, inlier_mm, seed=seed)
+    if got is None:
+        return None
+    n, d, inl = got
+    return n, d, X[inl], F[inl]
+
+
+def _best_partner(cands: list[dict], dist: Callable[[np.ndarray], np.ndarray]) -> dict[tuple, np.ndarray]:
+    """``{(frame, left segment): distances}``: ``dist(X)`` of each left segment's points with the partner that suits
+    that measure best (least median): each sheet judged with the pairing most generous to it."""
+    by: dict[tuple, np.ndarray] = {}
+    for c in cands:
+        g = (c["frame"], c["left"])
+        dd = dist(c["X"])
+        if g not in by or np.median(dd) < np.median(by[g]):
+            by[g] = dd
+    return by
+
+
+def _line_gaps(cands: list[dict], dists: list[Callable[[np.ndarray], np.ndarray]]) -> list[np.ndarray]:
+    """Per measure in ``dists`` the distances of the left segments that are this laser's line by at least one of them
+    (median within :data:`MAX_SHIFT_MM`: the family's other line, left over too where both are, is not judged), each
+    with its own best partner."""
+    by = [_best_partner(cands, f) for f in dists]
+    keep = [g for g in by[0] if min(float(np.median(b[g])) for b in by) <= MAX_SHIFT_MM]
+    return [np.concatenate([b[g] for g in keep]) if keep else np.zeros(0) for b in by]
+
+
+def _stereo_pass(samples: dict, fam: str, sheets: list[LaserPlane], K: np.ndarray, B: float, tol: float, frames: Any,
+                 c: float = 0.0, k: float = 0.0) -> int:
+    """How many left line pixels of ``fam`` on ``frames`` pass the second camera's check on at least one of ``sheets``
+    (cut with the sheet, their place in the right picture within ``tol`` px of a right line point, as
+    :func:`ohs.vision.laser.stereo_residual`), with the disparity read as off by ``c (1 + x_r^2) + k disp``
+    (:func:`_offset_depth`'s error; 0: as it is)."""
+    from scipy.spatial import cKDTree  # noqa: PLC0415
+
+    fx = float(K[0, 0])
+    total = 0
+    for f in frames:
+        got = samples.get(f, {}).get(fam)
+        if got is None or len(got[1]) == 0:
+            continue
+        uv, uv_r, _ = got
+        r = _rays(uv, K)
+        tree = cKDTree(uv_r)
+        passed = np.zeros(len(uv), dtype=bool)
+        for pl in sheets:
+            n, d = np.asarray(pl.normal, dtype=np.float64), float(pl.d)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                z = -d / (r @ n)
+            ok = np.isfinite(z) & (z > 0)
+            zz = np.where(ok, z, 1.0)
+            xr = r[:, 0] - B / zz
+            seen = (fx * B / zz + c * (1.0 + xr * xr)) / (1.0 - k)  # the disparity the pictures show if the depth is off
+            q = np.stack([uv[:, 0] - seen, uv[:, 1]], axis=1)
+            if ok.any():
+                dd, _ = tree.query(q[ok], k=1, distance_upper_bound=tol)
+                passed[np.flatnonzero(ok)[np.isfinite(dd)]] = True
+        total += int(passed.sum())
+    return total
+
+
+def _family_counts(samples: dict, planes: dict[str, LaserPlane], fam: str, ctx: dict, frames: Any) -> dict[str, int]:
+    """What the scan's own labels (engine tolerance, no depth check) give each sheet of ``fam`` on ``frames``."""
+    lab = _labels({f: samples[f] for f in frames if f in samples}, planes, ctx, None, engine=True)
+    out = {n: 0 for n in planes if _fam(planes[n]) == fam}
+    for got in lab.values():
+        if fam in got:
+            for n in out:
+                out[n] += int((got[fam] == n).sum())
+    return out
+
+
+def _fam(pl: LaserPlane) -> str:
+    from ohs.vision.laser import plane_family  # noqa: PLC0415
+
+    return plane_family(pl)
+
+
+def judge_starved(name: str, samples: dict, ctx: dict, planes: dict[str, LaserPlane], eng: dict, half: dict,
+                  inlier_mm: float, p: Any, stopped: Callable[[], None] = lambda: None) -> dict:
+    """The starved sheet ``name`` judged from its line in both pictures, on the frames a fit did not see (each half by a
+    fit made on the other): ``line_gap_mm`` {A, B, C} (median distance of the paired line points to the sheet as it is,
+    to it with the depth off by the error that best explains them (fitted on the other half), to the fitted sheet; each
+    with the pairing that suits it best), and ``stereo`` (the line pixels that pass the second camera's check:
+    ``before`` / ``after`` by the scan's labels with the sheet as it is / fitted, ``other_before`` / ``other_after``
+    for the family's other sheets; ``fitted`` / ``as_is`` / ``depth_off``: the family's line pixels that pass on one of
+    its sheets, with this one fitted / every one as it is / every one as it is and the depth off by that error: the
+    error is the stereo's, so it would show on every sheet, not on this one alone)."""
+    K, B = ctx["K"], ctx["B"]
+    fB = float(K[0, 0]) * B
+    fam = _fam(planes[name])
+    tol = float(ctx["lp"].stereo_tol_px)
+    pl = planes[name]
+    gA, gB, gC = [], [], []
+    st = {"before": 0, "after": 0, "other_before": 0, "other_after": 0, "fitted": 0, "depth_off": 0, "as_is": 0}
+    for h in (0, 1):
+        stopped()
+        train = [f for f in samples if half[f] != h]
+        test = [f for f in samples if half[f] == h]
+        fit = _pair_fit(_pair_candidates(samples, ctx["segs"], eng, fam, ctx, train), inlier_mm, pl)
+        if fit is None:
+            return {"why": "no sheet from the line in both pictures on one half of the frames"}
+        n, d, Xin, _ = fit
+        ray = Xin / Xin[:, 2:3]
+        c, k = stereo_offset(ray, Xin[:, 2], pl, fB, B)
+        cands = _pair_candidates(samples, ctx["segs"], eng, fam, ctx, test)
+
+        def off(X: np.ndarray, c: float = c, k: float = k) -> np.ndarray:
+            r = X / X[:, 2:3]
+            return _dist(r * _offset_depth(r, X[:, 2], c, fB, B, k)[:, None], pl.normal, pl.d)
+
+        ga, gb, gc = _line_gaps(cands, [lambda X: _dist(X, pl.normal, pl.d), off,
+                                        lambda X, n=n, d=d: _dist(X, n, d)])
+        gA.append(ga)
+        gB.append(gb)
+        gC.append(gc)
+        fitted = LaserPlane(name, n, d)
+        before = _family_counts(samples, planes, fam, ctx, test)
+        after = _family_counts(samples, {**planes, name: fitted}, fam, ctx, test)
+        st["before"] += before[name]
+        st["after"] += after[name]
+        st["other_before"] += sum(v for m, v in before.items() if m != name)
+        st["other_after"] += sum(v for m, v in after.items() if m != name)
+        rest = [q for m, q in planes.items() if m != name and _fam(q) == fam]
+        st["fitted"] += _stereo_pass(samples, fam, [fitted, *rest], K, B, tol, test)
+        st["depth_off"] += _stereo_pass(samples, fam, [pl, *rest], K, B, tol, test, c, k)
+        st["as_is"] += _stereo_pass(samples, fam, [pl, *rest], K, B, tol, test)
+    gaps = [np.concatenate(g) for g in (gA, gB, gC)]
+    if min(len(g) for g in gaps) == 0:
+        return {"why": "no paired line points on the frames the fit did not see", "stereo": st}
+    a, b, cc = (float(np.median(g[np.isfinite(g)])) if np.isfinite(g).any() else float("nan") for g in gaps)
+    return {"line_gap_mm": {"A": round(a, 3), "B": round(b, 3), "C": round(cc, 3)}, "stereo": st}
+
+
+def _decide_starved(name: str, s: dict, js: dict, p: Any, seeded: bool) -> None:
+    """The decision for a sheet fitted from its line in both pictures (``s`` from the judge on the pixels that fit labelled
+    again, ``js`` from :func:`judge_starved`). Every rule of the judge holds as for any sheet (another laser's line, the
+    caps, well founded, steady, the floor, clearly better than A on the depth beside the line) except B, which is
+    judged here for the whole family: a disparity error is the stereo pair's, not one sheet's, so "the depth is off, the
+    sheets are right" must hold for every sheet of the family at once. Its own best error is reported per sheet (B on
+    the depth and on the line points), but cannot decide here: a sheet off mostly by a shift is matched by its own
+    error on either (the piston's 0.49 deg and 2.6 mm: B 0.16 mm against C 0.06 on the line points, with an error of
+    6.9 px that would put the family's other sheet off its line). Then the extra conditions of this way: clearly better
+    than A on the line points too, its line pixels on unseen frames passing the second camera's check with the fitted
+    sheet (``sheet_stereo_gain`` times as many as with the sheet as it is, and at least half ``sheet_min_points``), with
+    the family's sheets as they are and the depth off by that error at least half a line fewer, and the family's other
+    sheets losing none of theirs. A sheet the old path replaced from the depth beside its line stays replaced; one whose
+    pixels were labelled by the fit from its line in both pictures (``seeded``) must pass these conditions too."""
+    s["paired"] = js
+    tie = bool(s.pop("_depth_b", False))  # set where the judge found its own depth error explains it as well
+    if s["replaced"] and not seeded:  # replaced by the old path, from the depth beside its line: that stands
+        return
+    if not (s["replaced"] or tie):
+        return
+    s["replaced"] = False
+    if "line_gap_mm" not in js:
+        s["why"] = js.get("why", "no judge from the line in both pictures")
+        return
+    g, st = js["line_gap_mm"], js["stereo"]
+    a, b, c = g["A"], g["B"], g["C"]
+    if not _better(c, a, p):
+        s["why"] = f"on the line points the fitted sheet is not clearly better (A {a:.2f}, C {c:.2f} mm)"
+    elif st["after"] < p.sheet_stereo_gain * max(st["before"], 1) or st["after"] < p.sheet_min_points / 2:
+        s["why"] = (f"its line pixels do not pass the second camera's check with the fitted sheet ({st['before']} -> "
+                    f"{st['after']} on frames it did not see)")
+    elif st["fitted"] - st["depth_off"] < 0.5 * st["after"]:
+        s["why"] = (f"the stereo depth may be off instead: with one error for the stereo pair the family's sheets as they "
+                    f"are pass the second camera's check nearly as well ({st['depth_off']} against {st['fitted']} "
+                    "pixels); the two cannot be told apart")
+    elif st["other_after"] < st["other_before"]:
+        s["why"] = (f"the family's other sheets would lose points ({st['other_before']} -> {st['other_after']} on frames "
+                    "it did not see)")
+    else:
+        s["replaced"] = True
+        s["won"] = "C"
+        s["why"] = (f"its line went to no laser; judged on that line in both pictures: turned {s['turn_deg']:.2f} deg "
+                    f"and shifted {s['shift_mm']:.2f} mm; line points {a:.2f} mm -> {c:.2f} mm (its own depth error: {b:.2f}), line "
+                    f"pixels passing the second camera's check {st['before']} -> {st['after']} on frames it did not see "
+                    f"(with one depth error for the pair: {st['depth_off']} of the family's against {st['fitted']})")
+
+
 def check_sheets(reader: Any, calib: ScannerCalibration, pipeline: Any = None, params: Any = None,
                  cancelled: Callable[[], bool] | None = None, progress: Callable[[float], None] | None = None
                  ) -> tuple[ScannerCalibration, dict]:
@@ -366,13 +697,23 @@ def check_sheets(reader: Any, calib: ScannerCalibration, pipeline: Any = None, p
     from ohs.vision.laser import measuring_planes, plane_family  # noqa: PLC0415
 
     p = params if params is not None else SelfCalParams()
-    ctx, samples = _samples(reader, calib, pipeline, p, cancelled, progress)
+    def stopped() -> None:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("cancelled")
+
+    def tell(share: float) -> None:
+        if progress is not None:
+            progress(share)
+
+    # the pictures take most of the time; the starved sheets (when any) the rest
+    ctx, samples = _samples(reader, calib, pipeline, p, cancelled, lambda s: tell(SAMPLES_SHARE * s))
     planes, K, B = ctx["planes"], ctx["K"], ctx["B"]
     fB = float(K[0, 0]) * B
     rep: dict = {"replaced": [], "frames": len(samples), "backend": ctx["backend"],
                  "flip_average": ctx["flip_average"], "sheets": {}}
     if not planes or not samples:
         rep["why"] = "no laser sheets or no lit pictures"
+        tell(1.0)
         return calib, rep
     inlier_mm = float(p.sheet_inlier_mm) * 1280.0 / ctx["width"]
     order = sorted(samples)
@@ -462,9 +803,12 @@ def check_sheets(reader: Any, calib: ScannerCalibration, pipeline: Any = None, p
             elif not _better(cc, a, p):
                 s["why"] = f"the fitted sheet is not clearly better on frames it did not see (A {a:.2f}, C {cc:.2f} mm)"
             elif not _better(cc, b, p):
-                s["why"] = (f"the stereo depth may be off instead: a disparity error of {s['offset_px']:.2f} px and a "
-                            f"the depth scaled by {1.0 / (1.0 - s['scale']):.3f} explain it nearly as well (B {b:.2f}, "
+                scale = 1.0 / (1.0 - s["scale"])
+                err = f"a disparity error of {s['offset_px']:.2f} px" + (
+                    f" and the depth scaled by {scale:.3f}" if f"{scale:.3f}" != "1.000" else "")
+                s["why"] = (f"the stereo depth may be off instead: {err} explains it nearly as well (B {b:.2f}, "
                             f"C {cc:.2f} mm); the two cannot be told apart")
+                s["_depth_b"] = True
             else:
                 s["replaced"] = True
                 s["why"] = (f"turned {turn:.2f} deg and shifted {shift:.2f} mm against the scan's stereo depth; "
@@ -478,8 +822,54 @@ def check_sheets(reader: Any, calib: ScannerCalibration, pipeline: Any = None, p
     decided = judge(first_fits)
     final, changed = first_fits, False
     good = [n for n, s in decided.items() if s.get("relabel")]
+    # a sheet the scan's own labels starve (its line goes to no laser) is fitted from its line in both pictures; that
+    # fit labels the pixels again like the others (and is judged from them, and from the line, below)
+    eng = _labels(samples, planes, ctx, p, engine=True)
+    starved = starved_sheets(eng, planes, p)
+    seeds: dict[str, LaserPlane] = {}
+    by_line: list[str] = []  # the starved upright sheets, judged on their line in both pictures too
+    for name, info in starved.items():
+        stopped()
+        fam = _fam(planes[name])
+        info["points"] = {"before": _family_counts(samples, planes, fam, ctx, order)}
+        if fam != "vertical":
+            info["why"] = "starved, but a level line cannot be paired by row in the two pictures: left as it is"
+            continue
+        if sum(_fam(planes[m]) == fam for m in planes) < 2:
+            info["why"] = ("only one sheet in its family: with no other sheet to show that the stereo depth is right, "
+                           "its line in both pictures cannot be told from a depth error; left to the depth beside the "
+                           "line, as any sheet")
+            continue
+        if all(m in starved for m in planes if _fam(planes[m]) == fam):
+            info["why"] = ("every sheet of its family is starved: not one sheet's fault (the stereo depth or the whole "
+                           "calibration may be off); left to the depth beside the line, as any sheet")
+            continue
+        if decided[name].get("relabel"):  # the depth beside its line already gives a fit to label again with
+            info["fitted_from"] = "depth beside the line"
+            by_line.append(name)
+            continue
+        got = _pair_fit(_pair_candidates(samples, ctx["segs"], eng, fam, ctx, order), inlier_mm, planes[name])
+        if got is None:
+            info["why"] = "its family's left-over line pixels form no sheet in the two pictures: left as it is"
+            continue
+        at = got[2].mean(axis=0)
+        turn, shift = sheet_change(planes[name], got[0], got[1], at)
+        theirs = other_line(name, got, planes, first_fits)
+        info.update(paired={"turn_deg": round(turn, 3), "shift_mm": round(shift, 3), "inliers": int(len(got[2])),
+                            "frames": int(len(np.unique(got[3])))})
+        if theirs is not None:
+            info["why"] = f"the left-over line is the {theirs} laser's: left as it is"
+        elif turn > MAX_TURN_DEG or abs(shift) > MAX_SHIFT_MM:
+            info["why"] = (f"the left-over line's sheet is {turn:.1f} deg and {abs(shift):.1f} mm from the calibration, "
+                           "too far to be this laser's line: left as it is")
+        else:
+            seeds[name] = LaserPlane(name, got[0], got[1])
+            info["fitted_from"] = "the line in both pictures"
+            by_line.append(name)
+    good = sorted(set(good) | set(seeds), key=list(planes).index)
     if good:  # the pixels labelled again with those fits, fitted again if a label changed, and judged again
-        redo = {**planes, **{n: LaserPlane(n, first_fits[n][3][0], first_fits[n][3][1]) for n in good}}
+        redo = {**planes, **{n: LaserPlane(n, first_fits[n][3][0], first_fits[n][3][1]) for n in good if n not in seeds},
+                **seeds}
         labels2 = _labels(samples, redo, ctx, p)
         changed = any(not np.array_equal(labels[f].get(fam, ()), labels2[f].get(fam, ())) for f in labels
                       for fam in set(labels[f]) | set(labels2[f]))
@@ -488,6 +878,24 @@ def check_sheets(reader: Any, calib: ScannerCalibration, pipeline: Any = None, p
             decided = judge(final)
     rep["labels_changed"] = bool(changed)
     rep["sheets"] = decided
+    for name, s in decided.items():
+        s["from"] = "the line in both pictures" if name in seeds else "depth beside the line"
+    for k, name in enumerate(by_line):
+        steps = iter(range(2))
+
+        def step(k: int = k) -> None:  # each half of the judge: a cancel is seen, the progress moves on
+            stopped()
+            tell(SAMPLES_SHARE + (1.0 - SAMPLES_SHARE) * (k + next(steps, 1) / 2.0) / len(by_line))
+
+        _decide_starved(name, decided[name], judge_starved(name, samples, ctx, planes, eng, half, inlier_mm, p,
+                                                           step), p, name in seeds)
+        tell(SAMPLES_SHARE + (1.0 - SAMPLES_SHARE) * (k + 1) / len(by_line))
+    for s in decided.values():
+        s.pop("_depth_b", None)
+    stopped()
+    tell(1.0)
+    if starved:
+        rep["starved"] = starved
     # a finding only: every well-founded sheet that stays asks for the same disparity error, clearly away from zero
     cs = [s["offset_px"] for s in decided.values() if s.get("founded") and not s["replaced"]]
     if len(cs) >= 2:
@@ -516,6 +924,9 @@ def check_sheets(reader: Any, calib: ScannerCalibration, pipeline: Any = None, p
                                right_image=bool(ctx["lp"].stereo_check))
     for name in rep["replaced"]:
         rep["sheets"][name]["measures"] = name in kept
+    for name, info in starved.items():  # what the scan's labels give its family after (no depth check)
+        info["points"]["after"] = _family_counts(samples, {n: out.lasers[n] for n in planes}, _fam(planes[name]), ctx,
+                                                 order)
     log.info("laser sheets replaced from the scan's stereo depth: %s",
              {n: (rep["sheets"][n]["turn_deg"], rep["sheets"][n]["shift_mm"]) for n in rep["replaced"]})
     return out, rep

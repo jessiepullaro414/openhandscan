@@ -12156,14 +12156,74 @@ the change.
   vertical sheet at 3 px sideways).
 - Between 0.25 and 1.0 degrees nothing is decided: the 12-18 scan's second horizontal reads 0.68 degrees off and is
   kept (replacing it looked worse against that scan's laser-refined mesh, which is not a fair judge).
-- The piston's vertical laser still gives under 3,000 points a scan, half of them more than 1.5 mm off: its line is
-  hardly found, and what is fitted there is the second vertical's line. Not solved here.
+- The piston's vertical laser gave under 3,000 points a scan: solved the same day, see the section below (its
+  line was found; its stored sheet was 0.5 degrees and 2.6 mm off, so its pixels passed the stereo check on no
+  sheet).
 - The thresholds rest on five real scans with a fault and one without.
 - The check uses the ordinary matcher (no near search); on the processor with the flip average as the pass has it.
 - The Lasers step that stored these sheets is the subject of the section above ("The Lasers step when a laser's
   views disagree about its sheet").
 - Guard: `tests/test_sheet_check.py` (27 tests; before the change the piston-like case leaves the laser points 0.35
   and 0.68 mm off).
+
+## A laser that gets almost no points: its sheet from its line in both pictures (on by default, 2026-12-20)
+
+**The fault.** On the piston scan of 2026-12-19 and the scan of 2026-12-18 (calibration `f6494dfc81da`) the
+`vertical` laser gave 2,996 points in a whole scan against 648,478 for `vertical_2`. Its line is in both pictures
+and is extracted, but its stored sheet (Lasers step: 3 views, 143 points) is 0.5 degrees and 2.6 mm off, so its
+pixels pass the stereo check on neither upright sheet and go to no laser. With no points beside the stored sheet,
+the sheet check above had nothing to fit ("what is fitted there is the second vertical's line").
+
+**What was built** (`ohs.calib.sheetfit`, part of `[process] sheet_check`). A sheet is *starved* when it gets under
+0.1 of its family's line pixels that go to no laser (at least 600 of those) while another sheet of the family is
+not starved. Its sheet is then fitted from the unlabelled line itself: left and right segments paired by row and
+triangulated, a RANSAC over frames within 10 degrees and 10 mm of the stored sheet. It replaces the stored sheet
+only when every guard of the sheet check holds, with the depth explanation judged for the whole family (the same
+disparity error would push the family's other line off its sheet), the other sheet losing no points, and the
+line's pixels on frames it did not see passing the stereo check with the fitted sheet. When every sheet of a
+family is starved it is not one sheet's fault and the ordinary check decides; with one sheet in a family (a
+2-laser scanner) this way cannot run and the report says so. The report's `sheet_check` gains `starved` and, per
+sheet, `from`.
+
+**Real scans, made again in full on the Radeon 680M** (frozen index copy; laser points against the result's own
+mesh; the plain mesh is the same to the vertex, 488,235):
+
+| scan | `vertical` replaced | `vertical` points | median to mesh | over 1.5 mm | `vertical_2` points |
+|---|---|---|---|---|---|
+| piston 2026-12-19 (190551), 573 s | 0.48 deg, -2.56 mm | 2,996 -> 620,341 | 1.07 -> 0.30 mm | 48.2 % -> 1.9 % | 648,478 -> 650,882 |
+| 2026-12-18 (160348) | 0.27 deg, -2.54 mm | - -> 275,908 | 0.25 mm | 1.2 % | 365,384 |
+
+The piston's other decisions are unchanged (`horizontal` 2.035 deg / 3.00 mm, `horizontal_2` 4.144 deg, the same
+points and distances as in the section above); the whole scan now has 2,611,807 laser points, 95 % within 1.5 mm
+of the mesh (before the day's changes 1,417,625 and 54 %). The check took 25 s in each remake. On the manifold
+(191005) both upright sheets are starved, so nothing new runs and its numbers are those of the section above;
+on 161108 and 234955 nothing is starved and the decisions and numbers are the same.
+
+**Refine with lasers on the piston, both ways** (the same plain mesh; copies outside the project): with the sheets
+as stored 772,893 points used, 368,532 left out as outliers, 11 % of the surface moved; with the corrected sheets
+2,541,440 used, 46,241 left out, 21 % moved. On the stack the two refined meshes differ by a median 0.05 mm, over
+0.3 mm on 9 %, 1.3 mm at most. The upper piston's skirt, by a circle fitted round it in 4 mm slices and averaged
+over its height: 82.08 mm plain, 82.30 mm refined with the stored sheets, 82.40 mm with the corrected ones,
+against 83.47 mm by calipers. The missing width is in the stereo-depth surface and is not answered by this.
+
+**Simulated** (independent review, processor): sideways 5/8/12 px, up/down 2/4/6/8 px and the baseline x0.94 /
+1.06 / 1.10 replace no right sheet (sideways and scale starve both upright sheets, so the ordinary check decides;
+up/down starves only the level sheets, which this way leaves alone); a sheet stored 9 degrees toward the false
+sheet where the two lines cross is still fitted 0.019 degrees from the true one; in 12 further cases the decisions,
+numbers and final sheets equal the previous commit's. With nothing starved the cost is one more labelling pass
+(0.2 to 0.4 s on 8 to 14 s).
+
+**Limits.**
+
+- A starved sheet together with a sideways error of the stereo depth is not replaced (the family judge cannot tell
+  them apart). A starved level sheet is left as it is, with the reason in the report.
+- The manifold's second vertical is not helped: both upright sheets are starved there.
+- A reflection is not simulated (the simulator has none); a thin part gives segments too short to pair, so nothing
+  is fitted there.
+- On a scanner whose two sheets of a family are under about 20 degrees apart the false crossing sheet could fall
+  inside the 10 degree window (this scanner: 39 to 40 degrees).
+- Guard: `tests/test_sheet_check.py` (34 tests; before the change the starved case is not replaced: "the stereo
+  depth may be off instead"). Tests green on the processor and the Radeon 680M.
 
 ## What the metrics mean
 
