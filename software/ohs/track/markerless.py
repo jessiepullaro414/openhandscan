@@ -233,6 +233,29 @@ every 5th frame, half size) that one-frame model shows a median 217 pixels (0 at
   takeover does not switch worlds. ``ohs.server.session`` drops the ring, keyframe and coverage entries of the
   frames before it, so the live preview does not mix the two worlds.
 
+**A patchy start** (:attr:`MarkerlessTracker.young_retry`; Open3D model only, off unless :mod:`ohs.app.pipeline`
+switches it on: the processor path at full resolution, the tracker on the raw depth only). The owner's scan of
+2026-12-16 16:11, without the dot pattern, tracked 1 of 2,935 frames on the processor path and 2,388 on the graphics
+card. The matcher was not the reason (165,000 against 184,000 pixels with depth in the first frame). Leaving out the
+hole borders ("Detailed parts" in the pipeline) took 44 % of them, and two rules of this path then lost the start:
+
+* the second frame had 186 inliers of 559 points (fitness 0.33, rms 0.39 mm), and ``min_inliers`` asks for 300. That
+  is a count at whatever stride the finest level has: at full resolution it samples every 8th pixel, a quarter of the
+  points a stride of 4 gives for the same surface;
+* the ray cast shows only surface fused ``raycast_weight_threshold`` (8) times, *capped by the frame count*: in a
+  model of up to 8 frames only what EVERY frame has seen. Patchy depth is not the same in two frames, so the model got
+  smaller with every frame (17,700 pixels to 10,900 over nine) and the fitness fell under its gate at the seventh.
+
+With the switch on, a frame that failed ``few_inliers`` or ``low_fitness`` while the model holds at most
+:data:`YOUNG_RETRY_FRAMES` frames is registered again: against all surface seen :data:`YOUNG_RETRY_WEIGHT` time (when
+that is less than the first cast asked for) and with :data:`YOUNG_RETRY_INLIERS` inliers. It is kept only when it
+passes every other gate, and two of them tighter: an rms of at most :data:`YOUNG_RETRY_RMSE_MM` and a step of at most
+:data:`YOUNG_RETRY_JUMP_MM` from the prediction (without them a plane tilted another way, no part of the scene, was
+taken 20 mm off at a fitness of 0.29 and an rms of 1.2 mm). ``info["young_model"]`` says True (kept) or False (still
+lost).
+So a scan can differ only from its first frame that was lost before. The first 60 processed frames of that scan are
+all tracked with it, within 0.9 mm and 0.1 deg of the graphics card's path; with the inlier count alone 4 of them.
+
 **A relocalisation it can stand behind** (``FusionParams.relock_*``; ENGINE_PLAN X4q; every one off by default, the
 live scan switches them on with :data:`LIVE_RELOCK`, Make mesh does not). The owner's live scan 10 processed 7.5
 frames a second, so a frame after one or two lost frames came half a second after the last good one, the hand had
@@ -493,6 +516,11 @@ LIVE_WEAK_VIEW: dict[str, Any] = {
 # FusionParams.model_normals = "vertex_map": no normal across a step in the vertex map's depth larger than this (mm);
 # a 0.5 mm plate's edge is no such step (its normals there follow the fused ramp)
 VERTEX_MAP_STEP_MM = 4.0
+YOUNG_RETRY_FRAMES = 20  # a patchy start (module docstring): the model's frames up to which a lost frame is tried again
+YOUNG_RETRY_WEIGHT = 1.0  # ... against all surface fused this often
+YOUNG_RETRY_INLIERS = 150  # ... with at least this many inliers (FusionParams.min_inliers is 300)
+YOUNG_RETRY_RMSE_MM = 1.0  # ... within this rms (FusionParams.max_rmse_mm is 2.5)
+YOUNG_RETRY_JUMP_MM = 10.0  # ... and this far from the prediction, widened as max_jump_mm (40) is after lost frames
 BORDER_PROBES = 8  # FusionParams.raycast_border_mm: probes on the circle, as the GPU model's rule (iv)
 
 # trilinear cell corners in the order of Open3D's ray-cast "index"/"interp_ratio" outputs
@@ -1137,6 +1165,7 @@ class MarkerlessTracker:
         self._last_step: tuple[np.ndarray, np.ndarray, float | None] | None = None  # (R, t, dt)
         self._v_w: np.ndarray | None = None  # the velocity guard's last velocity (world, mm/s); None: at rest
         self._guard_mm = 0.0  # how far (mm a frame) the guard moved the last accepted frame's velocity
+        self._cast_weight: float | None = None  # the weight threshold of the ray cast being made (_retry_young)
         self._weak_mm = 0.0  # ... and the weak-step rule (FusionParams.weak_step_*) its carried step
         self._weak_off_logged = False  # the weak-view gate's "off on this model" line was logged (weak_models)
         self._sample_failed = False  # the model's look-up raised once: no free-space measure until the next reset
@@ -1159,6 +1188,9 @@ class MarkerlessTracker:
         #: docstring, "Detailed parts"); :attr:`detail_frame` is the frame that decided it
         self.detail_mode = False
         self.detail_frame: int | None = None
+        #: a frame a young Open3D model would lose is registered again on easier terms (set by the pipeline for the
+        #: raw-depth tracker of the processor path; module docstring, "A patchy start")
+        self.young_retry = False
         if getattr(self, "imu_judge", None) is not None:
             self.imu_judge.cut()
 
@@ -1294,6 +1326,8 @@ class MarkerlessTracker:
 
     def _raycast_weight_threshold(self) -> float:
         p = self.params
+        if self._cast_weight is not None:
+            return float(min(self._cast_weight, max(self._n_integrated, 1)))
         thr = (p.gpu_weight_threshold if self._gpu is not None
                else RAYCAST_WEIGHT_THRESHOLD if p.raycast_weight_threshold is None else p.raycast_weight_threshold)
         return float(min(thr, max(self._n_integrated, 1)))
@@ -1385,6 +1419,34 @@ class MarkerlessTracker:
         res2 = self._icp(src, v2, widen, rot_sigma, extra_coarse=extra_coarse)
         T2 = v2.T_wc @ res2.T_delta
         return stats, ((res2, T2, v2) if self._gate(res2, T_start, T2, widen) is None else None)
+
+    def _retry_young(self, src: list, view: _ModelView, res: _IcpOutput, T_start: np.ndarray, widen: float,
+                     rot_sigma: float, extra_coarse: bool,
+                     reason: str | None) -> tuple[bool | None, tuple[_IcpOutput, np.ndarray, _ModelView] | None]:
+        """A patchy start (module docstring): a frame that failed ``few_inliers`` / ``low_fitness`` against a young
+        Open3D model (``res`` on ``view``), registered again against all surface seen :data:`YOUNG_RETRY_WEIGHT` time
+        and judged with :data:`YOUNG_RETRY_INLIERS` inliers, a closer fit and a smaller step, the other gates as they
+        are. Returns ``(None when nothing
+        was tried, else whether it passed; (res, T_wc, view) when it did)``."""
+        if (not self.young_retry or self._gpu is not None or reason not in ("few_inliers", "low_fitness")
+                or self._model_frames() > YOUNG_RETRY_FRAMES):
+            return None, None
+        own = self._raycast_weight_threshold()
+        if min(YOUNG_RETRY_WEIGHT, own) < own:
+            self._cast_weight = YOUNG_RETRY_WEIGHT
+            try:
+                view2 = self._raycast(T_start)
+            finally:
+                self._cast_weight = None
+            if view2 is None or view2.n_valid < self.params.min_model_px:
+                return False, None
+            view, res = view2, self._icp(src, view2, widen, rot_sigma, extra_coarse=extra_coarse)
+        T = view.T_wc @ res.T_delta
+        if (self._gate(res, T_start, T, widen, min_inliers=YOUNG_RETRY_INLIERS) is not None
+                or res.rmse > YOUNG_RETRY_RMSE_MM
+                or np.linalg.norm((invert_se3(T_start) @ T)[:3, 3]) > YOUNG_RETRY_JUMP_MM * widen):
+            return False, None
+        return True, (res, T, view)
 
     def _sparse_border(self, border_mm: float | None) -> float | None:
         """``FusionParams.sparse_border_mm`` when a cast with the border rule ``border_mm`` may be retried with it (the
@@ -2020,6 +2082,14 @@ class MarkerlessTracker:
             info["sparse_model"] = again is not None
             info["raycast_border_mm"] = view.border_mm
             info["model_frames"] = self._model_frames()
+        young, again = self._retry_young(src, view, res, T_pred, widen, rot_sigma, lost > 0, reason)
+        if young is not None:  # a patchy start (module docstring)
+            if again is not None:
+                res, T_est, view = again
+                reason = None
+                src_res = src
+            info["young_model"] = young
+            info["model_frames"] = self._model_frames()
         # the free-space rule needs the model's look-up: without one for this tracker as a whole (Open3D on a GPU
         # device, or after the look-up failed) the rule is off and re-locks are judged as before it, from the one start
         rule = p.relock_empty_max is not None and self._can_sample()
@@ -2232,12 +2302,13 @@ class MarkerlessTracker:
         while self._pending:
             self._integrate_cleaned(*self._pending.pop(0))
 
-    def _gate(self, res: _IcpOutput, T_pred: np.ndarray, T_est: np.ndarray, widen: float) -> str | None:
-        """Failure reason of an ICP result, or ``None`` if it is acceptable."""
+    def _gate(self, res: _IcpOutput, T_pred: np.ndarray, T_est: np.ndarray, widen: float,
+              min_inliers: int | None = None) -> str | None:
+        """Failure reason of an ICP result, or ``None`` if it is acceptable. ``min_inliers``: at most the setting's."""
         p = self.params
         if not res.ok_numeric or not np.all(np.isfinite(T_est)):
             return "diverged"
-        if res.n_inliers < p.min_inliers:
+        if res.n_inliers < (p.min_inliers if min_inliers is None else min(int(min_inliers), p.min_inliers)):
             return "few_inliers"
         if res.fitness < p.min_fitness:
             return "low_fitness"
