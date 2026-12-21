@@ -1611,8 +1611,10 @@ def process_recording(
             "n_rejected_by_depth": {name: int(n) for name, n in pipe.laser_rejected.items()},
         }
         if getattr(pipe, "laser_capped", None):
-            # of those, a level line's points the bound of the depth check's tolerance dropped (depth_check_level_mm;
-            # only when it dropped any: a scan it changes nothing in keeps its report as it was)
+            # a level line's points that would be in the output without the bound of the depth check's tolerance
+            # (depth_check_level_mm) and are not with it, in the frames whose points were added (n_rejected_by_depth is
+            # of every frame, and of what a later check would have dropped too). Only when there are any: a scan the
+            # bound changes nothing in keeps its report as it was
             report["lasers"]["n_rejected_by_level_bound"] = {name: int(n) for name, n in pipe.laser_capped.items()}
         if getattr(pipe, "planes_left_out", None):
             # sheets that cannot measure depth (they pass nearly through a camera centre): no points from them

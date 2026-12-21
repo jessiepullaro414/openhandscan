@@ -848,6 +848,7 @@ class _Held:
     gyro: bool  # it came with a gyro rotation
     res: list = field(default_factory=list)  # [(tracker, its TrackResult)] for every tracker that tracked it
     pts: dict[str, np.ndarray] = field(default_factory=dict)  # its laser points (camera frame)
+    took: dict[str, int] = field(default_factory=dict)  # ... and how many the level bound took (laser_capped)
     hole: tuple[float, float] | None = None  # the hole factor of the matcher that made its sigma (REVIEW F7)
 
     def of(self, tracker: Any) -> TrackResult | None:
@@ -868,6 +869,7 @@ class _OnProbation:
     hole: tuple[float, float] | None  # the hole factor of the matcher that made its sigma (REVIEW F7)
     fuse: bool  # False: a pose placed by the pictures' detail alone, which is fused nowhere ("Feature odometry")
     pts: dict[str, np.ndarray] | None = None  # its laser points (camera frame); None: no laser points were made
+    took: dict[str, int] = field(default_factory=dict)  # ... and how many the level bound took (laser_capped)
 
 
 def _fit_start(P: list[np.ndarray], times: list[float], j: int) -> np.ndarray:
@@ -1115,8 +1117,9 @@ class FramePipeline:
         self.detail_border_px = int(round(float(p.detail_border_px or 0.0) * self.image_size[0] / NOMINAL_WIDTH))
         #: laser points dropped because they disagree with the frame's dense depth, per line
         self.laser_rejected: dict[str, int] = {}
-        #: of those, the points of a level line the bound of the depth check's tolerance dropped (the check without it
-        #: would have passed them: LaserParams.depth_check_level_mm), per line
+        #: the points missing from the laser cloud for the bound of a level line's depth check, per line: they would be
+        #: in it without the bound (LaserParams.depth_check_level_mm; laser_points' ``capped``). Counted when their frame's
+        #: points are added, so not for a frame that adds none (not tracked), while laser_rejected has every frame's
         self.laser_capped: dict[str, int] = {}
         #: when a dict (set by the caller; None: not measured), each frame appends per line the signed
         #: distance of its laser points to the dense depth before the depth check (``laser_points``'s
@@ -1704,7 +1707,7 @@ class FramePipeline:
         # laser_triangulate_cpu are the work's own times
         fut_pts = None
         rejected: dict[str, int] = {}
-        capped: dict[str, int] = {}  # of those, what the bound of a level line's depth check dropped (laser_points)
+        capped: dict[str, np.ndarray] = {}  # the points the bound of a level line's depth check took (laser_points)
         dropped: dict[str, dict[str, int]] = {}  # what the rules for a sheet left out dropped (laser_points)
         gaps: dict[str, list[np.ndarray]] | None = {} if self.laser_depth_gaps is not None else None
         if futs is not None:
@@ -1774,20 +1777,20 @@ class FramePipeline:
             lines, lines_r, pts, tim["laser_extract_cpu"], tim["laser_triangulate_cpu"], t_lines = fut_pts.result()
             for name, n in rejected.items():
                 self.laser_rejected[name] = self.laser_rejected.get(name, 0) + n
-            for name, n in capped.items():
-                self.laser_capped[name] = self.laser_capped.get(name, 0) + n
             self._add_left_out_counts(dropped)
             if gaps and self.laser_depth_gaps is not None:
                 for name, arrs in gaps.items():
                     self.laser_depth_gaps.setdefault(name, []).append(np.concatenate(arrs))
             if clip_plane is not None:
                 pts = {name: self._clip_points(P, clip_plane) for name, P in pts.items()}
+                capped = {name: self._clip_points(P, clip_plane) for name, P in capped.items()}
+            took = {name: len(P) for name, P in capped.items() if len(P)}
             if self._held_now is not None:  # the scan's start: added at the frame's pose when the start is over
-                self._held_now.pts = pts
+                self._held_now.pts, self._held_now.took = pts, took
             elif self._prob_now is not None:  # a re-lock on probation: added when it has proven itself
-                self._prob_now.pts = pts
+                self._prob_now.pts, self._prob_now.took = pts, took
             elif track.ok:
-                self.cloud.add_frame(pts, track.T_wc, t=t)  # all lines at once: the frame counts once
+                self._add_points(pts, track.T_wc, t, took)  # all lines at once: the frame counts once
             wait = _ms(t0)
             tim["laser_extract"] = min(wait, max(0.0, 1e3 * (t_lines - t0)))
             tim["laser_triangulate"] = wait - tim["laser_extract"]
@@ -1852,6 +1855,12 @@ class FramePipeline:
         if keep_images:
             return LaserFrameResult(int(frame.index), float(frame.t_host), pts, lines, lines_r, tim, left_r, right_r)
         return LaserFrameResult(int(frame.index), float(frame.t_host), pts, lines, lines_r, tim)
+
+    def _add_points(self, pts: dict[str, np.ndarray], T_wc: np.ndarray, t: float, took: dict[str, int]) -> None:
+        """Add a frame's laser points to the cloud, and what the level bound took from them to :attr:`laser_capped`."""
+        self.cloud.add_frame(pts, T_wc, t=t)
+        for name, n in took.items():
+            self.laser_capped[name] = self.laser_capped.get(name, 0) + n
 
     def _add_left_out_counts(self, dropped: dict[str, dict[str, int]]) -> None:
         """Add a frame's counts of what the rules for sheets left out dropped to :attr:`planes_left_out`."""
@@ -2330,7 +2339,7 @@ class FramePipeline:
                 r = e.of(tr)
                 if r is not None and r.ok:
                     self._fuse(e.depth, r.T_wc, e.t, {}, e.sigma, pos=e.pos, hole=e.hole)
-                    self.cloud.add_frame(e.pts, r.T_wc, t=e.t)
+                    self._add_points(e.pts, r.T_wc, e.t, e.took)
             rep["ms"] = round(_ms(t0), 1)
             self.start_report = rep
             return
@@ -2357,7 +2366,7 @@ class FramePipeline:
                 self._trajectory[e.pos] = (e.t, T_prev.copy(), False)
                 continue
             self._fuse(e.depth, T, e.t, {}, e.sigma, pos=e.pos, hole=e.hole)
-            self.cloud.add_frame(e.pts, T, t=e.t)
+            self._add_points(e.pts, T, e.t, e.took)
             self._trajectory[e.pos] = (e.t, T.copy(), True)
             T_prev = T
         self._n_ok = sum(1 for _, _, k in self._trajectory if k)
@@ -2506,7 +2515,7 @@ class FramePipeline:
             if e.fuse:
                 self._fuse(e.depth, e.T_wc, e.t, {}, e.sigma, pos=e.pos, hole=e.hole)
             if e.pts is not None:
-                self.cloud.add_frame(e.pts, e.T_wc, t=e.t)
+                self._add_points(e.pts, e.T_wc, e.t, e.took)
         self._prob_counts["proven"] += 1
         self._prob_counts["frames_kept"] += len(held)
         self._prob_base_dropped = self._prob_lost = self._prob_in_cap = False

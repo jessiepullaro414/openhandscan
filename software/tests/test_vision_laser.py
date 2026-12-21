@@ -762,7 +762,7 @@ def test_a_level_line_far_off_the_depth_is_dropped_where_the_depth_doubts_itself
     pts = laser_points(left, None, K_FULL, B, {"horizontal": off}, lines_left=lines, depth=depth, depth_sigma=doubt,
                        rejected=rejected, capped=capped)
     assert len(pts["horizontal"]) == 0
-    assert rejected["horizontal"] == capped["horizontal"] == len(lines.horizontal)
+    assert rejected["horizontal"] == len(capped["horizontal"]) == len(lines.horizontal)
     good = laser_points(left, None, K_FULL, B, {"horizontal": H_PLANE}, lines_left=lines, depth=depth, depth_sigma=doubt)
     assert len(good["horizontal"]) == len(lines.horizontal)
     assert np.allclose(good["horizontal"][:, 2], 300.0)
@@ -801,7 +801,7 @@ def test_the_level_bound_counts_only_what_it_took_out_of_a_family(monkeypatch, c
     was = laser_points(left, None, K_FULL, B, {"horizontal": off, "horizontal_2": far}, loose, lines_left=lines,
                        depth=depth, depth_sigma=doubt)
     assert len(was["horizontal"]) == len(lines.horizontal)
-    assert capped.get("horizontal", 0) == rejected["horizontal"] == len(lines.horizontal)
+    assert len(capped["horizontal"]) == rejected["horizontal"] == len(lines.horizontal)
     # both wrong sheets pass it unbounded and disagree: dropped either way, so nothing is the bound's
     capped = {}
     both = laser_points(left, None, K_FULL, B, {"horizontal": off, "horizontal_2": near}, lines_left=lines, depth=depth,
@@ -809,4 +809,60 @@ def test_the_level_bound_counts_only_what_it_took_out_of_a_family(monkeypatch, c
     was = laser_points(left, None, K_FULL, B, {"horizontal": off, "horizontal_2": near}, loose, lines_left=lines,
                        depth=depth, depth_sigma=doubt)
     assert sum(len(v) for v in both.values()) == sum(len(v) for v in was.values()) == 0
-    assert sum(capped.values()) == 0
+    assert not capped
+
+
+@pytest.mark.parametrize("family", [1, 2])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_the_level_bound_counts_no_point_the_right_camera_would_drop_anyway(monkeypatch, compiled, family):
+    """A level sheet the right camera measures: a point the bound drops in the left picture is the bound's only when
+    the measuring from the right camera would have kept it. Here the depth is 8 mm off along the whole line, and the
+    right line of its second half has no point at the left points' rows, so without the bound half of the line is in
+    the result: that half is what the bound took, not the whole line. Alone and in a family of two sheets."""
+    import ohs.vision.laser as L
+    if not compiled:
+        monkeypatch.setattr(L, "_NATIVE", False)
+    plane = LaserPlane("horizontal", np.array([-0.05, -0.9594, 0.2822]), -71.67)
+    assert measuring_camera(plane, B) == "right"
+    u = np.arange(200.0, 1000.0)
+    x = (u - K_FULL[0, 2]) * 300.0 / F
+    y = -(plane.d + plane.normal[2] * 300.0 + plane.normal[0] * x) / plane.normal[1]
+    X = np.stack([x, y, np.full(len(u), 300.0)], axis=1)
+    uv, ruv = G.project_points(X, K_FULL), project_right(X, K_FULL, B)
+    half = np.arange(len(u)) >= len(u) // 2
+    ruv[half, 1] += 0.4  # within the stereo check's tolerance, but no right point or chord at the left point's row
+
+    def lines(p, seg):
+        return LaserLines(np.zeros((0, 2)), p, np.zeros(0), np.full(len(p), 100.0), np.zeros(0, np.int32), seg)
+
+    planes = {"horizontal": plane}
+    if family == 2:
+        planes["horizontal_2"] = LaserPlane("horizontal_2", plane.normal, -650.0)  # out of range on these rays
+    args = dict(lines_left=lines(uv, np.zeros(len(u), np.int32)), lines_right=lines(ruv, half.astype(np.int32)),
+                depth=np.full((H, W), 308.0, np.float32), depth_sigma=np.full((H, W), 60.0, np.float32))
+    left = np.zeros((H, W), np.uint8)
+    rejected, capped = {}, {}
+    pts = laser_points(left, None, K_FULL, B, planes, rejected=rejected, capped=capped, **args)
+    was = laser_points(left, None, K_FULL, B, planes, replace(LaserParams(), depth_check_level_mm=None), **args)
+    assert len(pts["horizontal"]) == 0 and len(was["horizontal"]) == len(u) // 2
+    assert rejected["horizontal"] == len(u)  # what the depth check dropped: its meaning is not changed
+    assert set(capped) == {"horizontal"} and np.array_equal(capped["horizontal"], was["horizontal"])
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_the_level_bound_counts_a_point_on_the_sheet_that_would_have_it(monkeypatch, compiled):
+    """A point of a family counts for the sheet the rules give it to without the bound, not for the one the depth
+    check's own count puts a dropped point on (here the first sheet listed, 72 mm off the depth)."""
+    import ohs.vision.laser as L
+    if not compiled:
+        monkeypatch.setattr(L, "_NATIVE", False)
+    lines = _wall_line(H_PLANE, 300.0, "horizontal")
+    planes = {"horizontal_2": LaserPlane("horizontal_2", H_PLANE.normal, H_PLANE.d * 380.0 / 300.0), "horizontal": H_PLANE}
+    args = dict(lines_left=lines, depth=np.full((H, W), 308.0, np.float32), depth_sigma=np.full((H, W), 5.0, np.float32))
+    left = np.zeros((H, W), np.uint8)
+    capped = {}
+    pts = laser_points(left, None, K_FULL, B, planes, capped=capped, **args)
+    was = laser_points(left, None, K_FULL, B, planes, replace(LaserParams(), depth_check_level_mm=None), **args)
+    assert sum(len(v) for v in pts.values()) == 0
+    assert len(was["horizontal"]) == len(lines.horizontal) and len(was["horizontal_2"]) == 0
+    assert set(capped) == {"horizontal"} and np.array_equal(capped["horizontal"], was["horizontal"])

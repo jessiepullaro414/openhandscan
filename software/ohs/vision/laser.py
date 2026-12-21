@@ -1322,26 +1322,31 @@ def triangulate_right(uv_left: np.ndarray, plane: LaserPlane, K: np.ndarray, bas
 
 def _remeasure(uv: np.ndarray, P: np.ndarray, plane: LaserPlane, K: np.ndarray, baseline: float, p: "LaserParams",
                right_uv: np.ndarray | None, right_seg: np.ndarray | None, depth: np.ndarray | None,
-               depth_sigma: np.ndarray | None, capped: dict[str, int] | None = None, name: str = "") -> np.ndarray:
-    """The kept points ``P`` of ``plane`` (left points ``uv``), measured from the camera that
-    measures it (:func:`measuring_camera`): ``P`` itself for the left camera; for the right one
-    :func:`triangulate_right`, then the depth range and, with a dense depth map, the depth check
-    again on the new points (a level line's with its bound, :func:`level_cap`; ``capped[name]`` counts what the bound
-    dropped). Points that fail are left out."""
+               depth_sigma: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """``(points, kept)``: the kept points ``P`` of ``plane`` (left points ``uv``), measured from the
+    camera that measures it (:func:`measuring_camera`): ``P`` itself for the left camera; for the right
+    one :func:`triangulate_right`, then the depth range and, with a dense depth map, the depth check
+    again on the new points (a level line's with its bound, :func:`level_cap`). Points that fail are
+    left out; ``kept`` is the mask of the rows of ``P`` that did not."""
     if p.triangulate_from != "farther" or right_uv is None or len(P) == 0 or measuring_camera(plane, baseline) == "left":
-        return P
+        return P, np.ones(len(P), bool)
     Q, ok = triangulate_right(uv, plane, K, baseline, right_uv, right_seg, p.stereo_tol_px)
     z = np.where(ok, Q[:, 2], np.nan)
     ok &= (z >= p.min_depth_mm) & (z <= p.max_depth_mm)
     if depth is not None and ok.any():
         i = np.flatnonzero(ok)
-        cap = level_cap([plane], p)
-        agree = depth_check(Q[i], depth, K, depth_sigma, p.depth_check_k, p.depth_check_min_mm, cap_mm=cap)
-        if capped is not None and cap is not None and not agree.all():
-            free = depth_check(Q[i[~agree]], depth, K, depth_sigma, p.depth_check_k, p.depth_check_min_mm)
-            capped[name] = capped.get(name, 0) + int(free.sum())
-        ok[i] = agree
-    return Q[ok]
+        ok[i] = depth_check(Q[i], depth, K, depth_sigma, p.depth_check_k, p.depth_check_min_mm,
+                            cap_mm=level_cap([plane], p))
+    return Q[ok], ok
+
+
+def _bound_took(gone: np.ndarray, uv: np.ndarray, P: np.ndarray, plane: LaserPlane, K: np.ndarray, baseline: float,
+                p: "LaserParams", *right_and_depth: Any) -> np.ndarray:
+    """The points of ``plane`` the bound of a level line's depth check (:func:`level_cap`) took out of the result:
+    ``gone`` marks the rows of ``uv`` / ``P`` that the rules in the left picture give to the plane without the bound
+    and that are not in its result with it; of those, the ones that measuring from the right camera would have kept
+    without the bound (``right_and_depth``: :func:`_remeasure`'s own arguments), as they would have been given."""
+    return _remeasure(uv[gone], P[gone], plane, K, baseline, replace(p, depth_check_level_mm=None), *right_and_depth)[0]
 
 
 def level_cap(planes: Sequence[LaserPlane], p: "LaserParams") -> float | None:
@@ -1505,7 +1510,7 @@ def laser_points(
     depth_gaps: dict[str, list[np.ndarray]] | None = None,
     exclude: Collection[str] = (),
     left_out_counts: dict[str, dict[str, int]] | None = None,
-    capped: dict[str, int] | None = None,
+    capped: dict[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
     """Validated laser points (mm, frame C) per calibrated plane: ``{name: (N,3)}``.
 
@@ -1526,8 +1531,10 @@ def laser_points(
     the :func:`depth_gap` of every point the depth check looks at, before it drops any (appended
     as one array per call; this changes no point). A level line's points are checked with the
     tolerance bounded (``params.depth_check_level_mm``, :func:`depth_check`'s ``cap_mm``);
-    ``capped`` (when given) counts, per plane, the points that bound dropped (the depth check
-    without it would have passed them; they are in ``rejected`` too). Plane names that are not
+    ``capped`` (a dict, when given) gets, per plane that lost any, the points (frame C) that would be
+    in the result without that bound and are not with it: not those another check drops anyway, as
+    the measuring from the right camera does. ``rejected`` counts what the depth check drops in the
+    left image, those included. Plane names that are not
     laser lines (see :func:`line_family`) are ignored.
 
     Several planes of one family (four lasers): each point of the family is triangulated on
@@ -1579,6 +1586,7 @@ def laser_points(
             continue
         fam = fam_of[name]
         P = triangulate_plane(lines_left.get(fam), K, plane)
+        free = None
         z = P[:, 2]
         ok = np.isfinite(z) & (z >= p.min_depth_mm) & (z <= p.max_depth_mm)
         if do_check and ok.any():
@@ -1588,26 +1596,29 @@ def laser_points(
                 depth_gaps.setdefault(name, []).append(depth_gap(P[ok], depth, K))
             cap = level_cap([plane], p)
             agree = depth_check(P[ok], depth, K, depth_sigma, p.depth_check_k, p.depth_check_min_mm, cap_mm=cap)
+            if capped is not None and cap is not None:  # what the check passes without the bound
+                free = ok.copy()
+                free[ok] = depth_check(P[ok], depth, K, depth_sigma, p.depth_check_k, p.depth_check_min_mm)
             if rejected is not None:
                 rejected[name] = rejected.get(name, 0) + int((~agree).sum())
-            if capped is not None and cap is not None and not agree.all():
-                free = depth_check(P[ok][~agree], depth, K, depth_sigma, p.depth_check_k, p.depth_check_min_mm)
-                capped[name] = capped.get(name, 0) + int(free.sum())
             keep = np.flatnonzero(ok)
             ok[keep[~agree]] = False
-        out[name] = P[ok]
-        if do_check and p.triangulate_from == "farther" and measuring_camera(plane, baseline) == "right":
-            out[name] = _remeasure(lines_left.get(fam)[ok], P[ok], plane, K, baseline, p, lines_right.get(fam),
-                                   lines_right.segments(fam), depth if use_depth else None, depth_sigma, capped, name)
+        right = (lines_right.get(fam) if do_check else None, lines_right.segments(fam) if do_check else None,
+                 depth if use_depth else None, depth_sigma)
+        out[name], kept = _remeasure(lines_left.get(fam)[ok], P[ok], plane, K, baseline, p, *right)
+        if free is not None:
+            free[np.flatnonzero(ok)[kept]] = False
+            if free.any():
+                took = _bound_took(free, lines_left.get(fam), P, plane, K, baseline, p, *right)
+                if len(took):
+                    capped[name] = took
     if skip:
         if rejected_all is not None:
             for name, k in rejected.items():
                 if name not in skip:
                     rejected_all[name] = rejected_all.get(name, 0) + k
         if capped_all is not None:
-            for name, k in capped.items():
-                if name not in skip:
-                    capped_all[name] = capped_all.get(name, 0) + k
+            capped_all.update((name, Q) for name, Q in capped.items() if name not in skip)
         if gaps_all is not None:
             for name, g in depth_gaps.items():
                 if name not in skip:
@@ -1622,20 +1633,20 @@ def _assign_planes(uv: np.ndarray, planes: list[LaserPlane], names: list[str], K
                    depth_gaps: dict[str, list[np.ndarray]] | None = None,
                    skip: Collection[str] = (),
                    counts: dict[str, dict[str, int]] | None = None,
-                   capped: dict[str, int] | None = None) -> dict[str, np.ndarray]:
+                   capped: dict[str, np.ndarray] | None = None) -> dict[str, np.ndarray]:
     """The points of one family split between its planes (see :func:`laser_points`): ``{name: (N,3)}``.
 
     The plane of each point is decided in the left image; a plane the right camera measures
     then gets its points from there (:func:`_remeasure`). ``depth_gaps`` measures each plane's
     points and the ones the depth check dropped that are counted as its rejected ones. Planes in
     ``skip`` take part in the decision but give no points (not in the result); ``counts`` gets
-    what the rules for them dropped (:func:`_left_out_counts`); ``capped`` what the bound of a level line's depth
-    check dropped (:func:`laser_points`)."""
+    what the rules for them dropped (:func:`_left_out_counts`); ``capped`` the points the bound of a level line's
+    depth check took out of the result (:func:`laser_points`)."""
     sk = [k for k, name in enumerate(names) if name in skip]
     want = bool(sk) and counts is not None
-    by_cap: list[np.ndarray] | None = [] if capped is not None else None
+    free: list[np.ndarray] | None = [] if capped is not None else None
     P, label, lost, blame, *was = _plane_labels(uv, planes, K, baseline, p, right_uv, depth, depth_sigma, sk, want,
-                                                by_cap)
+                                                free)
     if want:
         _left_out_counts(counts, names, sk, label, lost, blame, was[0])
     if rejected is not None and depth is not None:
@@ -1643,10 +1654,6 @@ def _assign_planes(uv: np.ndarray, planes: list[LaserPlane], names: list[str], K
             if k in sk:  # counted as the left-out sheet's own points dropped (counts), not as rejected
                 continue
             rejected[name] = rejected.get(name, 0) + int((lost & (blame == k)).sum())
-    if by_cap:
-        for k, name in enumerate(names):
-            if k not in sk and (by_cap[0] & (blame == k)).any():
-                capped[name] = capped.get(name, 0) + int((by_cap[0] & (blame == k)).sum())
     if depth_gaps is not None and depth is not None:
         for k, name in enumerate(names):
             sel = (label == k) | (lost & (blame == k))
@@ -1657,8 +1664,15 @@ def _assign_planes(uv: np.ndarray, planes: list[LaserPlane], names: list[str], K
         if name in skip:
             continue
         mine = label == k
-        out[name] = _remeasure(uv[mine], P[k][mine], planes[k], K, baseline, p, right_uv, right_seg, depth, depth_sigma,
-                               capped, name)
+        right = (right_uv, right_seg, depth, depth_sigma)
+        out[name], kept = _remeasure(uv[mine], P[k][mine], planes[k], K, baseline, p, *right)
+        if free:
+            gone = free[0] == k
+            gone[np.flatnonzero(mine)[kept]] = False
+            if gone.any():
+                took = _bound_took(gone, uv, P[k], planes[k], K, baseline, p, *right)
+                if len(took):
+                    capped[name] = took
     return out
 
 
@@ -1787,13 +1801,13 @@ def _right_explained(right_uv: np.ndarray, plane: LaserPlane, K: np.ndarray, bas
 
 def _plane_labels(uv: np.ndarray, planes: list[LaserPlane], K: np.ndarray, baseline: float, p: LaserParams,
                   right_uv: np.ndarray | None, depth: np.ndarray | None, depth_sigma: np.ndarray | None,
-                  skip: Collection[int] = (), before: bool = False, by_cap: list | None = None):
+                  skip: Collection[int] = (), before: bool = False, unbounded: list | None = None):
     """``(P, label, lost, blame)``: :func:`assign_planes`, and the points the depth check dropped on
     every plane they otherwise passed on (``lost``) with the plane of the best stereo residual there.
     ``before``: a fifth item, the labels the same pixels get without the rules for ``skip`` (as with
-    ``skip=()``, for :func:`_left_out_counts`), from the same checks. ``by_cap`` (a list): gets the
-    mask of the ``lost`` points the same rules would take (give a plane) with the depth check
-    without its bound (:func:`level_cap`): what the bound took out, not what both drop.
+    ``skip=()``, for :func:`_left_out_counts`), from the same checks. ``unbounded`` (a list): gets the
+    labels the same rules give with the depth check without its bound, where it has one
+    (:func:`level_cap`).
 
     ``skip``: indices of planes that give no points (a sheet that cannot measure depth). Its line's
     pixels must go to no other plane. Its depth range is any depth in front of the camera: a surface
@@ -1865,7 +1879,7 @@ def _plane_labels(uv: np.ndarray, planes: list[LaserPlane], K: np.ndarray, basel
     passed = ok.copy()
     dz = np.zeros((m, n))
     cap = level_cap(planes, p)
-    free = np.zeros((m, n), bool) if (by_cap is not None and cap is not None and depth is not None) else None
+    free = np.zeros((m, n), bool) if (unbounded is not None and cap is not None and depth is not None) else None
     if depth is not None:
         h, w = depth.shape[:2]
         for k in range(m):
@@ -1953,8 +1967,8 @@ def _plane_labels(uv: np.ndarray, planes: list[LaserPlane], K: np.ndarray, basel
         return label, lost, blame
 
     label, lost, blame = decide(ok, in_range, passed, resid, skip)
-    if by_cap is not None:  # dropped with the bound, kept without it (the same rules, the depth check unbounded)
-        by_cap.append(lost & (decide(ok, in_range, free, resid, skip)[0] >= 0) if free is not None else np.zeros(n, bool))
+    if free is not None:
+        unbounded.append(decide(ok, in_range, free, resid, skip)[0])
     if not before:
         return P, label, lost, blame
     # the same pixels without the rules for planes left out (their range and stereo check as any plane's): the

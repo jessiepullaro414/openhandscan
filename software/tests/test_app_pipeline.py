@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -176,6 +177,55 @@ def test_a_clip_plane_leaves_out_what_is_behind_it(reader):
     assert sum(len(P) for P in near.laser_points.values()) < sum(len(P) for P in plain.laser_points.values())
     assert all(np.all(P[:, 2] < z_cut) for P in near.laser_points.values())
     assert len(V) > 100 and V[:, 2].max() < z_cut + 5.0  # the model holds only what was kept
+
+
+@pytest.mark.parametrize("case", ["plain", "start", "clip"])
+def test_the_level_bound_counts_the_points_missing_from_the_scan(reader, monkeypatch, case):
+    """``laser_capped`` is, per line, what the laser cloud holds without the bound of a level line's depth check and not
+    with it: not the points of a frame that was not tracked (its points are added in neither), nor those a clip plane
+    leaves out; and those of the scan's held start when they are added."""
+    clip = None
+    if case == "clip":
+        with FramePipeline(reader.calibration()) as pipe:
+            z = np.concatenate(list(pipe.process(reader.frame(0), pose=np.eye(4)).laser_points.values()))[:, 2]
+        clip = (np.array([0.0, 0.0, -1.0]), float(np.median(z)))
+    got = {}
+    for level in (0.3, None):
+        with FramePipeline(reader.calibration(), PipelineParams(start_frames=3 if case == "start" else 0)) as pipe:
+            # a bound this simulated scan's good depth shows (the default takes nothing from it)
+            pipe.laser_params = replace(pipe.laser_params, depth_check_min_mm=0.05, depth_check_level_mm=level)
+            track, per_frame = pipe._track_markerless, []
+
+            def lost_at_5(*a, track=track, pipe=pipe, **kw):
+                res = track(*a, **kw)
+                return replace(res, ok=False) if len(per_frame) == 5 else res
+
+            monkeypatch.setattr(pipe, "_track_markerless", lost_at_5)
+            pipe.add_imu(reader.imu_samples())
+            for i in range(N):
+                r = pipe.process(reader.frame(i), clip_plane=clip)
+                assert r.track.ok == (i != 5)
+                per_frame.append({k: len(P) for k, P in r.laser_points.items()})
+            got[level] = (pipe.laser_cloud().raw_counts(), dict(pipe.laser_capped), per_frame)
+    (n, counted, frames), (n0, counted0, frames0) = got[0.3], got[None]
+    missing = {k: n0[k] - n.get(k, 0) for k in n0 if n0[k] != n.get(k, 0)}
+    assert missing.get("horizontal", 0) > 50 and "vertical" not in missing
+    assert frames0[5]["horizontal"] > frames[5]["horizontal"]  # the lost frame's points met the bound too
+    assert counted == missing and counted0 == {}
+
+
+def test_the_level_bound_counts_a_relock_on_probation_when_it_has_proven_itself(reader):
+    from ohs.app.pipeline import _OnProbation
+
+    P = np.array([[0.0, 0.0, 300.0]])
+    for proven in (True, False):
+        with FramePipeline(reader.calibration()) as pipe:
+            pipe._trajectory.append((0.0, np.eye(4), True))
+            pipe._prob = [_OnProbation(0, 0.0, np.eye(4), None, None, None, False, {"horizontal": P}, {"horizontal": 7})]
+            assert pipe.laser_capped == {}
+            pipe._prove() if proven else pipe._drop(ended=False)
+            assert len(pipe.laser_cloud()) == (1 if proven else 0)
+            assert pipe.laser_capped == ({"horizontal": 7} if proven else {})
 
 
 def test_defaults_follow_resolution():
