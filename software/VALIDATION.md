@@ -12597,6 +12597,75 @@ worth having; a new start after a loss (`reseed_after_lost`) would be the place 
 this change: the full test suite, the scorecard, the other scans in full on the processor, and the accuracy of
 the rescued frames against anything but the card's path.
 
+## The pistons' width on a simulated stack of known size: the tracked path sits too near the part (measured, nothing changed, 2026-12-21)
+
+**Why.** The owner's two stacked pistons read narrow (scan 190551: upper skirt B 82.13 mm against 83.47 by
+caliper, lower skirt D 80.69 against 84.70; the laser points alone 82.44 / 81.15) while the stack's height is
+right. The fusion weight above did not explain it. This is the same scan made in the simulator, where every
+size and every scanner position is known, measured after each step. No engine file was changed (main 22bcb69).
+
+**The scene.** Two perfectly round cylinders on a table: lower 84.70 mm (height 0 to 57), upper 83.47 mm (59 to
+137), a neck and ring grooves between. Two looks: "bare" (the engine's own bead-blasted aluminium albedo,
+contrast 0.03, no dot pattern) and a "matt" control (contrast 0.35). The four line lasers are on in every
+frame. Ideal cameras with the real focal length and baseline (1105.93 px, 59.944 mm). The path is the real
+scan 190551's tracked path (3,102 frames at 30 per second, cameras 164 to 360 mm above the table, looking
+down). Widths as a caliper takes them (across two opposite sectors of +-6 degrees, every 10 degrees) and by a
+circle fit, in bands B (62 to 106 mm above the table) and D (4 to 40). The simulator is Lambertian only: no
+mirror-like reflection, no MJPG compression, no lens blur, no calibration error.
+
+**The table** (mm, circle fit, against the truth B 83.47 / D 84.70; "by direction" is the caliper range):
+
+| step | B | D | B by direction | D by direction |
+|---|---|---|---|---|
+| exact depth, true positions, fused (320 frames): the floor | -0.07 | -0.06 | 83.10-83.32 | 84.34-84.68 |
+| lasers alone, true positions, bare (1,551 frames) | -0.01 | -0.01 | 83.28-83.35 | 84.55-84.60 |
+| matched depth, processor, true positions, matt | -0.06 | -0.06 | 83.13-83.30 | 84.43-84.54 |
+| matched depth, processor, true positions, **bare** | **-0.60** | **-0.74** | 82.41-82.92 | 83.17-85.34 |
+| matched depth, card, true positions, matt | -0.03 | -0.03 | 83.23-83.33 | 84.27-85.61 |
+| matched depth, card, true positions, bare | -0.06 | -0.08 | 83.10-83.32 | 84.21-85.28 |
+| `ohs process`, processor, true positions, bare (1,551) | -0.61 | -0.71 | 82.52-84.30 | 83.53-85.70 |
+| `ohs process`, card, true positions, bare (1,551) | -0.08 | -0.11 | 83.20-83.30 | 83.73-85.65 |
+| **`ohs process`, card, its own tracking, bare (3,102): mesh** | **-1.29** | **-1.07** | 81.84-82.24 | 83.14-85.31 |
+| **... the same run's laser points** | **-1.10** | **-0.91** | 82.00-82.31 | 83.47-83.71 |
+| *the real scan 190551: mesh* | *-1.34* | *-4.0* | *81.3-83.8* | *79.7-82.9* |
+| *the real scan 190551: laser points* | *-1.03* | *-3.55* | *81.7-83.5* | *80.4-81.6* |
+
+The caliper method itself reads about 0.11 mm short on a perfect circle, and the 1 mm fusion about 0.07 inside.
+
+**What it says.**
+
+- **On the graphics card (what the owner's scans use) the width is lost in the tracking, not in the depth, the
+  fusion or the lasers.** With the true positions the card's pipeline is within 0.11 mm; with its own tracking
+  (3,102 of 3,102 frames tracked, nothing lost) the mesh is 1.29 / 1.07 mm narrow and the laser points
+  1.10 / 0.91. For the upper skirt that is the real scan's figure (1.34 / 1.03).
+- **The tracked positions sit too near the part.** Against the true path (rigid fit of the camera centres,
+  median error 1.69 mm, 0.36 degrees) the tracked camera centres are 1.27 mm nearer the stack's axis at the
+  median (10th to 90th percentile 0.79 to 1.68; 1.03 / 1.53 / 0.99 / 1.37 in the four quarters of the scan),
+  0.96 mm forward along the view, and 0.04 mm off in height. The stack's height reads 137.15 against 137.0. So
+  the simulator shows the real scans' pattern: height right, width short. The self-calibration changed nothing
+  in this run (it judged 0.02 px before and after), so it is not the cause here.
+- **The processor's matcher has a loss of its own on bare metal** (0.60 / 0.74 mm), which the card's matcher
+  does not have. Pixel by pixel against the exact depth, away from the laser lines: the processor's disparity is
+  0.93 px short (depth 0.84 mm too far), 4.1 px within 10 px of the stack's outline and 0.74 px deep inside;
+  the card's is 0.23 px short (0.22 mm), 2.0 px within 10 px of the outline and 0.16 px deep inside. On the
+  laser lines both are right (0.07 / 0.04 px), and on the matt look both are right everywhere (0.06 / 0.02 px).
+  It is not pixel locking (flat over the disparity's fraction). Two study settings on the processor matcher
+  shrink the loss and do not remove it (smoothing a quarter: -0.17 / -0.45 mm; contrast normalisation:
+  -0.37 / -0.35); their cost on other scenes was not measured, and neither is proposed.
+- **A perfectly round part comes out "out of round".** By direction the pipeline spreads 1.8 mm (B) and 2.2 mm
+  (D) on the processor at true positions, and up to 2.2 mm at D on the card; the wide readings are the
+  directions at the edge of what the path sees, where the points come from steep views at the outline. So the
+  real scans' 2 to 3 mm spread between directions is not evidence that the skirts are oval.
+- **The lower skirt is not explained.** The real D is 4.0 mm short and the simulated 1.07.
+
+**Not measured, and limits.** Why the tracking pulls the positions in (not looked into yet). One path, one
+seed, 1 mm cells. The processor's own tracking lost this scene after 40 s (615 of 1,551 frames at 15 per
+second; at 30 per second it relocked 14 degrees wrong), so there is no processor row with tracking; over those
+615 frames its camera centres sit 0.31 mm nearer the axis. The matt look with tracking, the refine stage,
+mirror-like metal, MJPG, lens blur and the real calibration's distortion were not run. The scene has less for
+the tracker to hold than the owner's bench (a bare plane and a body of revolution). No driver timeout in the
+card runs (count 8 before and after).
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
