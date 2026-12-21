@@ -406,6 +406,13 @@ The buttons at the bottom:
 
 If you save a result graded below the bar, the app asks **Save a calibration below the quality bar?** You can press **Save anyway**; you can redo the step any time.
 
+A step saved with **Save anyway** keeps its grade, and the Setup overview says so afterwards:
+
+- **Saved as usable: ...** with what was short of good. The step counts as done.
+- **Saved as poor: ... Do the Lasers step again.** (or the Cameras or Motion sensor step). The step shows as a warning, and the calibration status reads **Check recommended for the lasers** with the reason **The laser calibration was saved as poor, below the quality bar, with Save anyway. Doing the Lasers step again clears this.** Only doing that step again clears it: the 2-minute check does not measure what made the step poor.
+
+When you redo the Cameras step and the lasers are carried over unchanged, the Lasers step keeps the grade it was saved at.
+
 After saving, the page says where the file went (`~/.ohs/calibration.json` by default for the real scanner) and offers **Next step:** and **Calibrate again**. A new calibration loads by itself when you save it.
 
 ### Go back to the previous calibration

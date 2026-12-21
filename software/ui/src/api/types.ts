@@ -388,8 +388,9 @@ export type LaunchCheck = {
 export type StepId = "connect" | "selftest" | "print" | "stereo" | "lasers" | "imu" | "check";
 export type StepState = "done" | "todo" | "warn" | "optional";
 export type SetupStep = { id: StepId; state: StepState; summary: string; when: string | null };
-/** Recorded by Studio when it saved that part of the calibration. */
-export type PartInfo = { when: string; summary: string; session: string | null };
+/** Recorded by Studio when it saved that part of the calibration. `grade` and `verdict` only for a step saved below
+ * the quality bar with Save anyway (its step row then says "Saved as usable: ..." / "Saved as poor: ..."). */
+export type PartInfo = { when: string; summary: string; session: string | null; grade?: "usable" | "poor"; verdict?: string };
 export type Paper = "letter" | "a4";
 
 export type SetupCalibration = {
@@ -443,7 +444,7 @@ export type HealthPart = "cameras" | "lasers" | "imu";
 export type HealthAction = { step: "check" | "stereo" | "lasers" | "imu"; text: string };
 export type HealthReason = {
   state: HealthState;
-  source: "scans" | "launch_check" | "board_check" | "board_check_age" | "scan";
+  source: "scans" | "launch_check" | "board_check" | "board_check_age" | "scan" | "saved_step"; // saved_step: a step saved as poor
   part: HealthPart | null;
   reason: string;
   action: HealthAction | null;

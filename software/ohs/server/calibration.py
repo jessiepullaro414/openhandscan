@@ -124,6 +124,7 @@ from ohs.server import calib_results
 from ohs.server.imaging import encode_jpeg
 from ohs.server.jobs import failure_notice
 from ohs.server.protocol import ApiError, jsonable, now_iso, preview_message
+from ohs.server.setup import kept_verdict
 from ohs.server.util import LatestWorker, RateMeter, join_thread, safe_call
 
 __all__ = ["CalibrationSession", "CalibrationManager", "SnapshotRecording", "KINDS", "GUIDANCE", "TARGET_VIEWS",
@@ -2504,14 +2505,22 @@ class CalibrationManager:
             notes = self._notes(s.kind, existing, new, s.value, s.lines, carried)
             if backup is not None:
                 notes.append(f"The previous calibration is kept as {Path(backup).name}.")
-            st.setup.record_part(s.target, s.kind, calib_results.part_summary(s.kind, s.report or {}, s.value), s.id)
+            # the grade it was saved at (kept below good: Save anyway), with the step's verdict, for Setup to say
+            # (the verdict without its in-session advice and pointers to the result page: setup.kept_verdict)
+            st.setup.record_part(s.target, s.kind, calib_results.part_summary(s.kind, s.report or {}, s.value), s.id,
+                                 grade=r.get("grade"), verdict=kept_verdict(r.get("verdict"), r.get("advice")))
             if s.kind == "stereo":
                 for part, gone in (("lasers", not new.lasers), ("imu", new.imu is None)):
                     p = (carried or {}).get(part)
                     if gone:
                         st.setup.drop_part(s.target, part)
                     elif p and p.get("value") is not None:
-                        st.setup.record_part(s.target, part, calib_carry.summary(p), s.id)
+                        if p.get("how") == "resolved":  # worked out again: the carry's own grade and words
+                            grade, verdict = p.get("grade_after"), calib_carry.words(p)
+                        else:  # the same planes or motion sensor moved over: the grade it was saved at
+                            grade, verdict = st.setup.part_grade(s.target, part)
+                        st.setup.record_part(s.target, part, calib_carry.summary(p), s.id, grade=grade,
+                                             verdict=verdict)
             s.mark_saved({"path": str(path), "backup": str(backup) if backup is not None else None, "notes": notes})
             self._end(s, keep=True)
             if s.target == "device":

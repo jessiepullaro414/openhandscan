@@ -48,6 +48,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -64,6 +65,12 @@ log = logging.getLogger(__name__)
 STEP_IDS = ("connect", "selftest", "print", "stereo", "lasers", "imu", "check")
 TARGETS = ("device", "sim")
 PARTS = ("stereo", "lasers", "imu")
+#: grades saved only with Save anyway (below the quality bar): kept with the step, said in its checklist row
+BELOW_GOOD = ("usable", "poor")
+#: the wizard step's name, for "Do the Lasers step again." (the app's step titles, ui/src/lib/setup.ts)
+STEP_TITLES = {"stereo": "Cameras", "lasers": "Lasers", "imu": "Motion sensor (IMU)"}
+#: the health part (ohs.calib.health.PARTS) of each calibration step
+HEALTH_PART = {"stereo": "cameras", "lasers": "lasers", "imu": "imu"}
 STANDARD_LINES = ("vertical", "horizontal")  # the config's default [lasers] lines
 PRINT_OK_PCT = 0.3  # |error| within this: the print is exact
 PRINT_APPLY_PCT = 4.0  # up to this: a printer's scaling, the measurement can be used
@@ -104,6 +111,50 @@ def lasers_that_cannot_measure(calib: Any) -> str | None:
                         screws="screws" if many else "screw", each="each" if many else "the",
                         sheet="sheets pass" if many else "sheet passes",
                         it="they" if many else "it", is_="are" if many else "is")
+
+
+#: the result page's pointers to its advice ("The advice below says which views.", "... (below)"), which Setup's
+#: checklist does not show: left out of a kept verdict wherever they stand
+_POINTERS = (re.compile(r"\s*The advice below says[^.]*\."), re.compile(r"\s*\(below\)"))
+#: the verdicts' own fallbacks when no advice applied (calib_results: _stereo, _imu): in-session instructions too
+_FALLBACKS = ("Start over with 15–25 views.", "Add a few more varied views.", "Record again.")
+#: a closing sentence that tells the owner to do something in the session (add or drop views, record, press a button)
+_INSTRUCTION = re.compile(r"(?:^|(?<=[.!?])\s+)(?:Add|Drop|Press|Record|Start over|Rotate|Keep the whole board|Hold the "
+                          r"board|Calibrate again|Turn on|Check the)\b[^.!?]*[.!?]$")
+
+
+def kept_verdict(verdict: str | None, advice: Any = ()) -> str:
+    """The step's verdict as Setup keeps it after the session: without the result page's pointers to its advice and
+    without the in-session advice it ends with (the result's ``advice`` texts, the fallbacks, any closing instruction),
+    so only what it says about the calibration is left. The one place this is done (saved and shown)."""
+    text = str(verdict or "")
+    for p in _POINTERS:
+        text = p.sub("", text)
+    ends = [str(a.get("text") or "") for a in (advice or ()) if isinstance(a, dict)] + list(_FALLBACKS)
+    text = text.strip()
+    while text:
+        cut = next((e for e in ends if e and text.endswith(e)), None)
+        if cut is not None:
+            text = text[: -len(cut)].rstrip()
+            continue
+        m = _INSTRUCTION.search(text)
+        if m is None:
+            break
+        text = text[: m.start()].rstrip()
+    if text and text[-1] not in ".!?":
+        text += "."
+    return text
+
+
+def saved_below_words(kind: str, grade: str, verdict: str | None) -> str:
+    """The checklist row of a step saved below good with Save anyway: "Saved as poor: <what the step's verdict says>
+    Do the Lasers step again." (poor: the one instruction), "Saved as usable: <what it says>" (usable: it works, no
+    instruction)."""
+    text = kept_verdict(verdict)
+    out = f"Saved as {grade}" + (f": {text}" if text else ".")
+    if grade == "poor":
+        out += f" Do the {STEP_TITLES.get(kind, kind)} step again."
+    return out
 
 
 def parse_iso(text: str | None) -> datetime | None:
@@ -406,9 +457,12 @@ class SetupManager:
         lc = sec.get("launch_check") if sec.get("launch_source") != "replay" else None
         key = health.calibration_key(calib)
         scans = [e for e in self.store.scan_health() if e.get("calibration") == key]
+        # a step saved below good with Save anyway (record_part): poor is "Check recommended" for its part
+        grades = {HEALTH_PART[k]: info["grade"] for k, info in cal["parts"].items()
+                  if isinstance(info, dict) and info.get("grade") in BELOW_GOOD}
         try:
             return health.status(saved=saved or cal["modified"], launch_check=lc, last_check=sec.get("last_check"),
-                                 scans=scans, mends_rows=mends)
+                                 scans=scans, mends_rows=mends, saved_grades=grades)
         except Exception as e:  # a status must never cost the setup state
             log.warning("the calibration status could not be made: %s", e, exc_info=True)
             return None
@@ -469,6 +523,17 @@ class SetupManager:
                 return f"{info.get('summary') or 'Calibrated'}, {ago(info['when'])}", info["when"]
             return f"{fallback}, {ago(modified)}" if modified else fallback, modified
 
+        def done_row(kind: str, fallback: str) -> dict:
+            """The row of a saved step: "done" as before, or, saved below good, what it was saved as."""
+            s, w = part_summary(kind, fallback)
+            info = parts.get(kind)
+            grade = info.get("grade") if isinstance(info, dict) else None
+            if grade not in BELOW_GOOD:
+                return step(kind, "done", s, w)
+            # usable works: a done row that says so; poor: a warning row with the one instruction
+            return step(kind, "done" if grade == "usable" else "warn", saved_below_words(kind, grade, info.get("verdict")),
+                        w)
+
         if calib is None:
             out.append(step("stereo", "todo", "Calibrate the two cameras with the board (about 5 minutes)"))
             out.append(step("lasers", "todo", "Calibrate the cameras first, then the laser lines"))
@@ -476,8 +541,7 @@ class SetupManager:
         else:
             rms = calib.stereo.rms
             text = f"Calibrated ({rms:.2f} px)" if rms == rms else "Calibrated"
-            s, w = part_summary("stereo", text)
-            out.append(step("stereo", "done", s, w))
+            out.append(done_row("stereo", text))
             lasers = cal["lasers"]
             configured = cal["lasers_configured"]
             missing = cal["lasers_missing"]
@@ -487,9 +551,8 @@ class SetupManager:
             if not missing and cannot:  # every laser calibrated, but one cannot measure depth
                 out.append(step("lasers", "warn", cannot, modified))
             elif not missing:
-                s, w = part_summary("lasers", "Both laser lines calibrated" if len(configured) == 2 else
-                                    f"All {len(configured)} laser lines calibrated")
-                out.append(step("lasers", "done", s, w))
+                out.append(done_row("lasers", "Both laser lines calibrated" if len(configured) == 2 else
+                                    f"All {len(configured)} laser lines calibrated"))
             elif two and lasers:  # the two standard lasers: the words of the two-laser app
                 other = "horizontal" if "vertical" in lasers else "vertical"
                 out.append(step("lasers", "warn", f"Only the {lasers[0]} laser is calibrated: calibrate the "
@@ -505,8 +568,7 @@ class SetupManager:
             else:
                 out.append(step("lasers", "todo", "Calibrate the laser lines with the board (about 3 minutes)"))
             if calib.imu is not None:
-                s, w = part_summary("imu", "Motion sensor calibrated")
-                out.append(step("imu", "done", s, w))
+                out.append(done_row("imu", "Motion sensor calibrated"))
             else:
                 out.append(step("imu", "todo", "Calibrate the motion sensor: hold still, then rotate (about 2 minutes)"))
         from ohs.calib.health import read_last_check
@@ -627,8 +689,23 @@ class SetupManager:
         self.store.add_scan_health(item)
         self.publish()
 
-    def record_part(self, target: str, part: str, summary: str, session: str | None) -> None:
-        self.store.set_part(target, part, {"when": now_iso(), "summary": summary, "session": session})
+    def record_part(self, target: str, part: str, summary: str, session: str | None, grade: str | None = None,
+                    verdict: str | None = None) -> None:
+        """Keep a saved step. ``grade``/``verdict``: the result's, kept only below good (saved with Save anyway:
+        usable or poor), so a good save's record is as before; a record without them reads as before."""
+        info: dict[str, Any] = {"when": now_iso(), "summary": summary, "session": session}
+        if grade in BELOW_GOOD:
+            info["grade"] = str(grade)
+            if verdict:
+                info["verdict"] = str(verdict)
+        self.store.set_part(target, part, info)
+
+    def part_grade(self, target: str, part: str) -> tuple[str | None, str | None]:
+        """``(grade, verdict)`` kept with a saved step below good, else ``(None, None)``."""
+        info = self.store.target(target)["parts"].get(part)
+        if not isinstance(info, dict) or info.get("grade") not in BELOW_GOOD:
+            return None, None
+        return info["grade"], info.get("verdict")
 
     def drop_part(self, target: str, part: str) -> None:
         self.store.set_part(target, part, None)

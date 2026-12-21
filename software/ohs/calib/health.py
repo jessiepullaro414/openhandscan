@@ -227,7 +227,7 @@ STATES = ("valid", "check", "recalibrate")  # index = level: 0, 1, 2
 STATE_LABELS = {"valid": "Calibration valid", "check": "Check recommended", "recalibrate": "Recalibration required"}
 PART_LABELS = {"cameras": "Cameras", "lasers": "Lasers", "imu": "Motion sensor (IMU)"}
 _PART_RANK = {"cameras": 0, "lasers": 1, "imu": 2, None: 3}
-_SOURCE_RANK = {"board_check": 0, "scans": 1, "launch_check": 2, "board_check_age": 3}
+_SOURCE_RANK = {"board_check": 0, "scans": 1, "launch_check": 2, "board_check_age": 3, "saved_step": 4}
 
 #: a board check (or a calibration step) older than this: "Check recommended". Provisional and
 #: cautious: the simulator has no warm-up, knocks or loose screws, so it cannot say how fast a real
@@ -674,6 +674,26 @@ def _board_findings(last: dict | None, saved: datetime | None, now: datetime,
     return out, passed, rows_ok
 
 
+#: the calibration step of each part, in a sentence ("The laser calibration was saved as poor ...")
+_SAVED_WORDS = {"cameras": "camera calibration", "lasers": "laser calibration", "imu": "motion sensor calibration"}
+#: the wizard step's name (the app's step titles, ui/src/lib/setup.ts)
+_SAVED_STEP = {"cameras": "Cameras", "lasers": "Lasers", "imu": "Motion sensor (IMU)"}
+
+
+def _saved_findings(saved_grades: dict[str, str] | None) -> list[dict]:
+    """A step saved as poor with Save anyway: "Check recommended" for its part, with redoing that step to do. The
+    grade is the step's own verdict, measured when it was saved; nothing later clears it but the step done again."""
+    out: list[dict] = []
+    for part in PARTS:
+        if (saved_grades or {}).get(part) != "poor":
+            continue
+        out.append({"source": "saved_step", "level": 1, "part": part,
+                    "reason": (f"The {_SAVED_WORDS[part]} was saved as poor, below the quality bar, with Save anyway. "
+                               f"Doing the {_SAVED_STEP[part]} step again clears this."),
+                    "action": _action(_PART_STEP[part]), "then": None, "kind": "saved_poor", "value": None})
+    return out
+
+
 def read_last_check(last: dict | None, mends_rows: bool) -> dict | None:
     """The last check as the status reads it now. One that found a height mismatch Make mesh corrects
     (``rows_mended_px``) stands as it is while ``mends_rows``; else (the setting turned off since, or no level laser any
@@ -801,8 +821,13 @@ def scan_status(block: dict | None, *, tracking_model: str | None = None, lines:
 
 def status(*, saved: Any = None, launch_check: dict | None = None, last_check: dict | None = None,
            scans: Sequence[dict] = (), now: Any = None, max_age_days: float = BOARD_CHECK_MAX_AGE_DAYS,
-           window: int = SCANS_WINDOW, agree: int = SCANS_AGREE, mends_rows: bool = False) -> dict:
+           window: int = SCANS_WINDOW, agree: int = SCANS_AGREE, mends_rows: bool = False,
+           saved_grades: dict[str, str] | None = None) -> dict:
     """The calibration's status (module docstring, rules 1-5), for the setup state.
+
+    ``saved_grades``: ``{part: grade}`` of the calibration steps saved below the quality bar with Save anyway (the
+    setup state's record of the step). A step saved as poor is "Check recommended" for its part until the step is done
+    again (:func:`_saved_findings`); usable adds nothing (it works). None or empty: as before.
 
     ``mends_rows``: Make mesh can correct a height mismatch now (``[process] self_calibrate`` on and a level laser,
     :func:`ohs.server.calib_results.corrects_height`); False, the default, when not known. A last check that found one
@@ -836,7 +861,7 @@ def status(*, saved: Any = None, launch_check: dict | None = None, last_check: d
                       frames=it.get("frames"), cpu_path=it.get("cpu_path"), mended=it.get("mended") is True)
         readings.append((it, _answered(r, _time(it.get("when")), rows_ok)))
     scan_f, levels, used = _from_scans(readings, window, agree)
-    findings = board + scan_f + ([launch] if launch else [])
+    findings = board + scan_f + ([launch] if launch else []) + _saved_findings(saved_grades)
     if (launch_ok or rows_ok is not None) and levels["cameras"] is None:
         levels["cameras"] = 0
     evidence = []
