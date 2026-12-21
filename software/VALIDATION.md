@@ -12449,6 +12449,87 @@ and meshes are byte-identical.
 - `lasers.n_rejected_by_depth` keeps its old meaning (dropped by the check in the left picture, in every
   processed frame); it is not the number of points missing and the new count is not a part of it.
 
+## The pistons' width: a fusion weight against steep views, built, measured, not adopted, not in the tree (2026-12-21)
+
+**The question.** The owner's calipers read 83.47 mm on the upper piston's skirt (B) and 84.70 mm on the lower
+one's (D); the scans of 2026-12-16 (161108) and 2026-12-19 (190551) read less. The study of 2026-12-17 had found
+stereo points seen at a steep angle lying inside the skirt, so the rule tried was: an observation seen steeply
+counts for less when the model averages (`ConfidenceTsdf(incidence_weight=(cos_full, power, w_min))`, weight
+`max(w_min, min(1, cos / cos_full)^power)`, cos from the depth map's own normal over a 9 x 9 box; default off).
+Processor only, true-pose scorecard scenes at 1 mm, seed 0. Nothing of it is in the tree.
+
+**Where the bands are.** Both scans show the same stack the same way up, two pistons crown up. B = upper skirt,
+66 to 104 mm above the table on 161108 and 62 to 106 on 190551; D = lower skirt, 8 to 36 and 4 to 40 mm. Widths
+below are taken as calipers take them: across two opposite sectors of +-6 degrees, every 10 degrees.
+
+| mm | B fitted circle | B by direction | D fitted circle | D by direction |
+|---|---|---|---|---|
+| calipers | | 83.47 | | 84.70 |
+| 190551 mesh (graphics card) | 82.13 | 81.3 to 83.8 | 80.69 | 79.7 to 82.9 |
+| 190551 mesh refined with lasers | 82.34 | 81.8 to 84.1 | 80.94 | 80.3 to 83.05 |
+| 190551 laser points alone | 82.44 | 81.7 to 83.5 | 81.15 | 80.4 to 81.6 |
+| 161108 mesh, refine stage | 82.06 | 81.6 to 82.5 (60 to 110 degrees only) | 81.65 | 81.3 to 83.0 |
+| 161108 mesh, track stage | 81.89 | 81.2 to 82.2 | 81.76 | 80.5 to 82.7 |
+
+- The meshes are out of round by 2 to 3 mm between directions, the laser points by 1.7 mm, and the widest
+  readings sit beside directions that were not seen. Whether that is the part (the calipers' direction is not
+  known) or the scan (stereo and lasers share the scanner's path) is not settled: it needs caliper readings by
+  direction. A fitted circle is in any case not a caliper reading.
+- D is short in every direction seen on both scans, by 1.6 to 1.8 mm at the widest and more elsewhere; the laser
+  points alone read lower still.
+- The three lasers that see B on 190551 agree within 0.3 mm with each other and within 0.1 to 0.4 mm with the
+  mesh. Their sheets were corrected from this scan's own depth, so they share its scale.
+
+**Stereo depth by angle** (median radius of a point minus that of the points seen within 25 degrees of facing in
+the same 10 degree x 4 mm cell; scan's own poses):
+
+| angle from facing | 40-50 | 50-60 | 60-70 | 70-80 | share beyond 50 |
+|---|---|---|---|---|---|
+| 190551 B | -0.04 | -0.16 | -0.43 | -0.57 | 14 % |
+| 190551 D | +0.14 | -0.04 | -0.16 | -0.16 | 18 % |
+| 161108 B | +0.29 | +0.27 | +1.40 | +2.71 | 15 % |
+| 161108 D | +0.17 | +0.52 | -0.60 | +0.27 | 8 % |
+
+On 190551 steep points lie a little inside and are few; on 161108, measured this way, they lie outside (the
+earlier "inside" came from circles fitted to single frames with a free centre). Seen in 3-D the cameras look
+down on the stack and almost no skirt pixel is seen within 30 degrees of facing.
+
+**What the rule does to the skirts** (diameter change over the cells both meshes have):
+
+| setting | 161108 B | 161108 D | 190551 B | 190551 D |
+|---|---|---|---|---|
+| (0.71, 4, 0.02) | +0.05 | +0.02 | +0.04 | +0.04 |
+| (0.87, 8, 0.001) | +0.08 | +0.11 | +0.02 | -0.04 |
+| the skirt's true normals in place of the depth map's, (0.87, 8, 0.001) | +0.05 | +0.07 | +0.17 | +0.25 |
+
+Two reasons it is so little. The depth map's own normal does not see the steep views on this metal (at a true 70
+to 90 degrees its cosine reads 0.67 to 0.79, not 0.09 to 0.26). And a steep view hardly moves a surface that
+other views see: its error lies along the ray, mostly past the truncation (on exact depth, twelve views at 76
+degrees that were 1.5 mm off moved the fused surface by 0.008 mm).
+
+**What it costs** (today -> rule (0.71, 4, 0.02)):
+
+| scene | measure | today | rule |
+|---|---|---|---|
+| hole plate 120 mm up | p95 mm | 1.244 | 1.366 |
+| hole plate 10 mm up | p95 mm | 1.654 | 1.937 |
+| car panel | p95 mm | 2.332 | 2.661 |
+| bracket | shaft radius error / bosses | -0.159 / -0.304, -0.224 | -0.043 / -0.333, -0.276 |
+| standing walls | error of the 0.5 / 1 / 2 mm wall | 0.786 / 0.534 / 0.354 | 0.960 / 0.534 / 0.573 |
+
+On exact depth a 1 mm wall seen all round read 0.76 mm with the rule against 0.97 mm today.
+
+**Decision.** Not adopted and not kept as a switch: at most a tenth of a millimetre for the skirts, worse on four
+of five scenes, and a thin wall made thinner. Found on the way: the model's averaging weight is 1 per look
+whatever the sigma, so the sigma model's steep-view factor (`inc_amp`, `inc_cos`) has never moved a surface; and
+over the same places the graphics card's depth gives a mesh 0.64 mm (B) and 0.84 mm (D) wider than the
+processor's depth on 190551.
+
+**Not measured.** The graphics card's depth by angle on these frames; 161108 after its first 57 s; the pin scene;
+stray-vertex counts; tracked poses; other seeds; 0.5 mm cells. What the scans cannot settle: the calipers'
+readings by direction, a matt plate of known length, and the same pistons with developer spray (whether D's
+shortfall is the bare metal).
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
