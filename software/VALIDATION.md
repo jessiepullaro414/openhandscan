@@ -12731,6 +12731,64 @@ the as-is remake of 190551 reproduces the earlier result exactly):
 1 mm tracking model (in work); the slow second cause; one run per setting, one simulated scene. No driver
 timeout in any of the card runs (count 8 throughout).
 
+## A 1 mm tracking model as the default: built, judged on the scorecard, not adopted (2026-12-21)
+
+This follows the two sections above. The change was built in a work copy only (the tracking model's cells default
+to the mesh model's 1 mm where today they are `max(2.0, mesh cell)`; an explicit `track_voxel_mm` wins either way)
+with a guard test (four round posts, model at the true positions: mean forward error per frame +0.066 mm with
+2 mm cells, +0.012 with 1 mm). No engine file changed on main (62d5800); `track_voxel_mm` stays a setting.
+Scorecard recordings, tracked, the cached depth fed, old against new, rule: better or the same on every scene.
+
+**Processor path: worse.** sheet-s0 loses the scan (19 of 240 frames tracked, path 298 mm off; old 240, 6.4 mm),
+and neither 1.5 mm cells nor an 8 mm band rescue it; fins-s0 path median 2.66 to 12.0 mm; on fins-s1 the 0.5 mm
+wall is nearly lost (kept 0.75 to 0.08); the existing test of a dark part on the processor path fails (slides
+25.7 mm, bound 5 mm). Better: the bracket (p95 0.81 to 0.53 mm), the bores (-1.02 to -0.57, -0.87 to -0.47 mm),
+and the simulated stack's first 300 frames (mesh B / D -1.21 / -1.15 to -0.78 / -0.60 mm). Tracker time the
+same; the Open3D tracking model takes 3.6 to 4 times the memory (45 to 157 MB on the bracket). The processor
+scenes already start 6 to 10 mm off at the first frame; the 2 mm model (8 mm band) pulls that back, the 1 mm
+model (4 mm band) often does not.
+
+**Graphics card: mixed, so not adopted either.** All 13 recordings tracked every frame in every run (26 runs of
+16 to 61 s, then 23 more for the variants; no driver timeout). Errors in mm against the truth; "within 1 mm" is
+the share of the true surface the mesh covers within 1 mm:
+
+| scene | number | 2 mm cells, 4 mm band (today) | 1 mm cells, 2 mm band | 1 mm cells, 4 mm band |
+|---|---|---|---|---|
+| bracket240-s0 | path max | 1.15 | 7.43 | 1.56 |
+| | surface p95 / within 1 mm | 0.45 / 0.992 | 3.39 / 0.570 | 0.48 / 0.991 |
+| | signed surface error | -0.064 | -0.023 | -0.107 |
+| | shaft diameter error | +0.017 | -0.159 | -0.146 |
+| | upright thickness error | -0.295 | not measurable | -0.413 |
+| | bosses answered (of 3 + 3) | 3 + 3 | 0 + 0 | 3 + 3 |
+| sheet-s0 | 1 mm rib / 2 mm flange / 3 mm rib | +0.97 / +0.60 / +0.53 | +0.41 / -0.06 / -0.31 | +0.73 / +0.28 / +0.22 |
+| sheet-s1 | 1 mm rib / 2 mm flange / 3 mm rib | +0.66 / +0.25 / +0.17 | none / -0.33 / -1.22 | +0.40 / -0.21 / -0.20 |
+| | within 1 mm | 0.978 | 0.851 | 0.974 |
+| sheet-s2 | 1 mm rib / 2 mm flange / 3 mm rib | +1.21 / +0.60 / +0.72 | +0.60 / -0.04 / -0.02 | +0.65 / +0.23 / +0.11 |
+| fins-s2 | 0.5 / 1 / 2 mm wall | +1.26 / +0.91 / +0.54 | +0.85 / +0.62 / +0.19 | +1.08 / +0.76 / +0.38 |
+| | 0.5 mm wall kept within 0.5 mm | 0.447 | 0.746 | 0.658 |
+| holes-high-s0 | bore diameter / answered | -0.53 / 3 | -0.004 / 1 | -1.31 / 1 |
+| holes-low-s0 | bore diameter / answered | -0.40 / 3 | +0.48 / 1 | -0.29 / 2 |
+| | 25 mm hole diameter | +0.47 | +0.59 | +0.18 |
+| plate05-s0 | 0.5 mm plate thickness | -0.001 | -0.004 | -0.001 |
+
+With 1 mm cells and the card's band of 2 cells the path slides by 6 to 7 mm part way through the bracket and the
+three sheet recordings. Two checks say why: today's cells with the volume halved to 384 mm (as 1 mm cells make
+it) change nothing (bracket path max 1.18, p95 0.46), so it is not the smaller volume; 1.5 mm cells (3 mm band)
+still slide on the bracket (6.49 mm), 1 mm cells with a 4 mm band do not (1.56). The band is the range the
+tracker pulls a frame back from, and the bracket needs more than 3 mm of it.
+
+1 mm cells with today's 4 mm band keep about half of the thin-wall gain and none of the slides, but they fail
+the rule: the path's median error is larger on 10 of 13 recordings (bracket median 0.49 to 0.95 mm, fins-s0 0.53 to 1.02),
+the bracket's surface moves inward (signed -0.064 to -0.107, bosses' radius -0.25 / -0.23 to -0.35 / -0.26),
+and the bore on holes-high goes from -0.53 to -1.31 mm with 1 answer of 3. Read together with the stack: a
+finer tracking model moves every surface by about a tenth of a mm the same way, which helps where today's mesh
+is too thick (thin walls scanned from both sides) and hurts where it is already slightly small.
+
+**Standing.** The short band measures best and holds worst; the two cannot both be had by a setting. What
+remains to try is in the registration itself: pull in with the long band, then refine against a short one, or
+take the model's known forward reading out of the step. Not built. Runs: `scratch\pullin` (`REPORT2.md`,
+`sc_table_old_new.md` processor, `sc_table_gpu.md` and `sc_table_gpu_t4g.md` card, `run_gpu3..5.out`).
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
