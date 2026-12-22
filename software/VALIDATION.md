@@ -12666,6 +12666,71 @@ mirror-like metal, MJPG, lens blur and the real calibration's distortion were no
 the tracker to hold than the owner's bench (a bare plane and a body of revolution). No driver timeout in the
 card runs (count 8 before and after).
 
+## Why the tracked path sits too near the part: the tracking model's band (measured, nothing changed yet, 2026-12-21)
+
+This follows the section above. No engine file changed (main 8292966); the settings below were switched for the
+runs only.
+
+**The creep starts at once and is not loop drift.** Simulated stack, card, the tracked path against the true one
+anchored at the first frame (no fit): 0.40 mm forward along the view after 10 frames of an almost still view,
+0.62 after 60, 0.99 after 200, then 1.0 to 1.8 mm to the end of the scan.
+
+**It does not need the depth error** (processor, first 300 frames, the simulator's exact depth in place of the
+matched depth, the matcher's holes kept): forward error 0.26 / 0.32 / 0.43 / 0.51 mm at frames 10 / 60 / 200 /
+298 against 0.19 / 0.35 / 0.50 / 0.45 with the matched depth. The exact depth halves the sideways error and the
+rotation error (rms 0.67 to 0.48 mm) and leaves the forward creep.
+
+**Each frame is registered a little forward against the tracking model.** With the model built at the true
+positions and each frame registered from its true position (no feedback), the forward error per frame is:
+
+| tracking model | processor (Open3D model) | card (its own model) |
+|---|---|---|
+| as is: 2 mm cells (processor band 8 mm, card band 4 mm) | +0.037 (first 10 frames +0.065) | +0.040 |
+| 1 mm cells | +0.004 to +0.007 | +0.009 |
+| processor with a 4 mm band; card with an 8 mm band | +0.118 | +0.030 |
+| against a perfect view of the surface (no model) | -0.035 | - |
+
+The registration itself is not the cause (it errs slightly backwards against a perfect view). The model reads a
+convex surface farther than it is (ray cast against the exact depth: +0.04 mm on the stack, +0.014 on the
+table), the frame is fused where it was registered, and the error is carried on. A study agent's prediction for
+the card from the processor model (0.12 to 0.16 mm a frame) was wrong: the card measures 0.04.
+
+**The whole simulated scan on the card with the tracking model switched** (3,102 frames, all tracked in every
+run, 520 to 570 s each; width error by circle fit against the truth, mesh B / D, then the laser points):
+
+| tracking model | band | mesh | laser points | camera centres nearer the axis (median) |
+|---|---|---|---|---|
+| as is: 2 mm cells, band 2 cells | 4 mm | -1.29 / -1.07 | -1.10 / -0.91 | 1.27 mm |
+| **1 mm cells, band 2 cells** | **2 mm** | **-0.30 / +0.07** | **-0.25 / +0.15** | 0.90 mm |
+| 2 mm cells, band 4 cells | 8 mm | -2.06 / -1.93 | -1.91 / -1.78 | 1.67 mm |
+| 1 mm cells, band 4 cells | 4 mm | -0.88 / -0.57 | -0.78 / -0.30 | 1.17 mm |
+
+The error follows the band's length in mm at least as much as the cell size. On the first 300 frames alone the
+1 mm cells remove the early creep (0.07 mm after 10 frames against 0.40) but the forward error is back near
+1 mm by frame 200 with every setting, so a second, slower cause remains and is not found.
+
+**The owner's two piston scans on the card, as is against 1 mm tracking cells** (remade into a scratch folder;
+the as-is remake of 190551 reproduces the earlier result exactly):
+
+| scan | tracked | skirt B | skirt D |
+|---|---|---|---|
+| 190551 as is | 3,102 of 3,102 | 82.13 | 80.69 |
+| 190551, 1 mm tracking cells | 3,102 of 3,102 | 85.26 | 83.46 |
+| 161108 as is | 2,388 of 2,935 | 81.90 | 82.71 |
+| 161108, 1 mm tracking cells | 2,641 of 2,935 | 82.30 | 82.81 |
+
+- 190551 grows by about 3 mm, three times what the simulation predicts; 161108 by 0.1 to 0.4 mm (few
+  directions seen there). Against the calipers as noted (upper 83.47, lower 84.70) 190551 goes from
+  -1.34 / -4.01 to +1.79 / -1.24; if the stack stood the other way round in that scan, from -2.57 / -2.78 to
+  +0.56 / -0.01. The scan itself reads the upper skirt of 190551 as the larger by 1.3 to 1.8 mm in every version,
+  laser points alone included; the stack's order in that scan is asked of the owner and not assumed.
+- A setting that moves a width by 3 mm shows how strongly the size hangs on the tracking model. One scan landing
+  well is not proof that 1 mm cells are right.
+
+**Not measured yet.** The scorecard, the thin-wall scenes, the live tracker's cost and the test suite with a
+1 mm tracking model (in work); the slow second cause; one run per setting, one simulated scene. No driver
+timeout in any of the card runs (count 8 throughout).
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
