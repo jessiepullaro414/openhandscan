@@ -13014,8 +13014,26 @@ processor also test_track_accel_judge 40, test_server_relock_probation_carry 1, 
 test_app_cli 49, test_app_config 23, test_server_presets 6, test_server_error_words 104. Driver timeouts
 during the card runs: none.
 
-**What this does not do.** It will probably not bring back the front-of-engine scan: there the hand came back
-further than the 160 mm reach. A test on the laptop made the lost remainder of that scan (from 218 s) as its
+**The front-of-engine scan with the search on** (laptop, RTX 3070 Ti, 1 mm, Standard, main b88c994; added the
+same day). This section first said the search would probably not bring this scan back. It did: 8,417 of 14,663
+frames tracked instead of 6,138, in 1,042 s. During the loss 14 places were refused for 3.0-11.6 % of their
+points in space the model saw empty, and 8 searches of 1,237 starts within 160 mm registered nothing; the place
+was found after 5,882 lost frames (196 s), 89 mm from the last good pose (fitness 0.63, 0.5 % in empty space,
+the same place on 3 frames, no rival). Two later losses of 212 and 112 frames were found again (fitness 0.50
+and 0.39). Counts: searches 416, rechecks 21, found 3, contradicts 14, unsure 0; one search took 45.5 ms
+(median), 275 ms at most. Sigma median 0.902 mm, p95 2.99. Where the new mesh lies:
+
+- against the mesh made without the search: 68.5 % of its vertices within 2 mm (median 0.46 mm); 25.8 % are new
+  surface, more than 5 mm from it (the top of the head and the studs);
+- that new surface against the lost remainder made as its own scan and placed by a whole-model match (next
+  paragraph): 31.3 / 55.8 / 68.4 / 79.1 % within 1 / 2 / 3 / 5 mm, and as a rigid piece it moves 2.4-3.4 mm and
+  0.7-1.7 deg onto it.
+
+So the two ways of bringing the lost part back disagree by about 3 mm, the size found on the pistons. Which of
+the two is nearer the truth is not known (the whole-model match itself fitted 0.887 mm at 33 % overlap). The
+reason for off by default holds on a second scan.
+
+**The remainder as its own scan.** A test on the laptop made the lost remainder of that scan (from 218 s) as its
 own scan: 7,892 of 8,131 frames tracked (97.1 %), sigma median 0.906 mm. Placed on the first part by a
 whole-model match it had one clear place (score 0.23 against 0.009 for the next), 33 % overlap, 53 % new
 surface, and was refused on fit: 0.887 mm against the 0.7 mm limit. On overlap where both meshes are well
