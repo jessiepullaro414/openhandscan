@@ -13123,6 +13123,83 @@ fairer one. Both say the same thing: passes far apart in time do not agree to 1 
   out: depth against the laser points of the same frame, by time through the scan, by distance and by place
   in the picture.
 
+## One frame's depth against its own laser lines: the right camera's angle wanders during a scan (2026-12-23)
+
+No code changed. Measured by hand on the laptop on the two engine scans (`scan-20261221-224239`, 568 s, and
+`scan-20261222-004226`, first 205 s), each with the calibration its result used (after the scan's own
+correction). No camera path takes part except where said. The question was why the same surface seen minutes
+apart shares so few points within 1 mm even at the best fit (section above).
+
+**Three disparities at the same pixel**, for the two upright lasers, whose line is seen in both pictures:
+the matcher's (6-10 px beside the line), the line's own (its centre in the left and in the right rectified
+picture, no matcher) and the laser plane's (the measuring camera's ray on the calibrated plane). Medians per
+frame, then per 30 s block; "spread" is highest block minus lowest.
+
+| scan | matcher minus line | line minus plane | upright laser 1 / 2 | row miss between the pictures |
+|---|---|---|---|---|
+| whole engine, 568 s | 0.20 px | 1.68 px | 1.83 / 0.96 px | 0.47 px |
+| front of engine, 205 s | 0.11 px | 0.72 px | 0.95 / 0.72 px | 0.64 px |
+
+- **The matcher is not the cause.** It follows the lines to 0.1-0.2 px in every block. On the bright line
+  itself it reads 0.04-0.26 px differently than beside it.
+- **The geometry wanders.** Line minus plane by block on the whole engine: -0.06, -0.39, (60 s: the two
+  lasers disagree), +0.39, +0.97, +1.22, +1.20, +0.56, +0.90, +0.25, +0.20, -0.10, -0.16, -0.45, +0.42, +0.06, -0.44,
+  -0.26, -0.21 px. One pixel is 0.6 mm of depth at 200 mm, 1.4 mm at 300 mm, 2.4 mm at 400 mm.
+- **It follows time, not the surface.** Laser points placed by the tracked path only to find the same surface
+  (15 mm cells), offset modelled as a part per cell plus a part per block: the time part spreads 1.59 px
+  (correlation 0.94 with the raw series), the surface part -0.22 to +0.51 px (p10 to p90), 0.16 px left per
+  cell. The same surface reads up to 1.5 px different between minute 3 and minute 9.
+- **It is not hand motion.** Against pitch rate, yaw rate and sideways speed over distance every correlation
+  is 0.07 or less; the implied time offset between the two pictures is under 0.2 ms; a fit to them takes the
+  spread from 1.68 to 1.67 px. The camera delivers one side-by-side frame.
+- **It is not simply temperature.** Chip temperature rises steadily 24.4 to 26.6 degC while the offset rises,
+  falls, rises and goes negative (correlation -0.41).
+- By place in the picture the offset is flat within 0.14 px (middle and right columns, whole engine).
+
+**Which side moves.** The four lasers are fixed to the housing; two are measured from the left camera and two
+from the right. A turn of one camera across predicts a fixed ratio between them; sheets moving on their own
+predict none.
+
+| | upright laser 2 against laser 1 (slope) | left on laser 2 after the turn that zeroes laser 1, six blocks |
+|---|---|---|
+| measured | 0.37 (correlation 0.74) | - |
+| right camera turns | 0.48 predicted | 0.13 px at most |
+| left camera turns | 2.09 predicted | up to 1.87 px |
+
+The high blocks minus the low blocks are also flat in pixels across distance (laser 1: +1.30, +1.12, +1.41,
++1.40, +1.54 px from 160 to 420 mm), which a turn gives; a moved sheet, baseline or scale would give about
+twice as much near as far. So the likely moving part is the right camera's angle across, by -0.78 to +1.02 px
+(-0.040 to +0.052 deg) through this scan. The level lasers have too few points per block to confirm, and one
+block (60 s) does not fit. The scan's own correction (`ohs/calib/selfcal.py`) fits one turn for the whole
+scan, so up to about 0.8 px either way stays in.
+
+**Correcting it does not tie the passes.** The 11 pieces of the early and late groups of the section above,
+remade with each piece's own turn (the remake without a turn reproduces the original exactly; the turned
+pieces move 0.1-1.0 mm along the normal, as the pixels say):
+
+| | as before | with the turn |
+|---|---|---|
+| early group fitted to late group | refused, fit 0.912 mm, 7 % overlap | refused, fit 1.011 mm, 6 % |
+| share within 1 mm at that fit | 27.7 % | 25.1 % |
+| move the fit wants | 12.8 mm, 3.2 deg | 13.3 mm, 2.9 deg |
+| 28 direct pairs accepted | 0 | 0 |
+| pulley across sides (72.37 / 26.99) | 73.94 / 27.36 | 74.19 / 27.65 |
+
+So the wandering angle is a real term of 0.5-1 mm in depth, the size of the 1 mm target, but it is not what
+keeps passes minutes apart from fitting: those want a rigid move of 10-13 mm, which is placement (the path),
+and at the best fit three quarters of the shared surface still differs by more than 1 mm.
+
+**What follows.**
+
+- A correction of the right camera's turn that follows time is a candidate for the 0.5-1 mm term only. The
+  2026-12-17 trial that let the laser sheets follow time was not better on every scan; this is a different,
+  tied model (one angle, both upright lasers). It is tested first by camera depth against camera depth on a
+  scan where pieces do fit (front of engine), not built on this evidence alone.
+- The whole-engine recording is not brought together by anything tried: Straighten with fuller clouds, pieces
+  fitted with usual or relaxed limits, a loop check, group and laser ties, and this turn.
+- Checks that use the laser lines as truth carry this term too: a block's laser points can sit up to about
+  0.8 px from where the camera depth of the same frame sits.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
