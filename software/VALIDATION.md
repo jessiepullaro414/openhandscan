@@ -12905,6 +12905,33 @@ to run there. The new process test therefore compares every channel but that one
 joined mesh. Without a graphics card `recon="auto"` is the Open3D model, which has no file. Whole-grid meshing
 of a model at or under 131,056 bricks while memory is short may lean on the page file, as before.
 
+## The whole engine at 1 mm on the owner's laptop, after the two changes above (2026-12-22)
+
+The 568 s scan of a whole engine that died in Open3D.dll at 1 mm (main 62d5800) was made again through the app
+at main 4d0814f on the same laptop (RTX 3070 Ti 8 GB, 32 GB of memory): finished in 1,500 s ("Mesh ready"), no
+crash. 16,550 of 16,706 frames tracked (the same as at 2 mm), every tracked frame fused: no "not fused", "pool
+is full" or "no memory" line. The model: 441,438 bricks (15,297 MB), 119,167 on the card, 322,271 waiting in
+the computer's memory (11,201 MB), 38 moves, 300,245 bricks brought back, 0 refused. Mesh 2,104,676 vertices and
+3,785,767 faces before cleanup. Sigma median 0.956 mm, p95 4.66 mm (the 2 mm mesh: 1.99 / 11.7).
+
+**What it proves and what not.** The smaller memory need of a move (5acdcf0) and a mesh of 441,438 bricks
+without the crash: proven. Bricks on disk (4d0814f): not used, the memory was enough (`on_disk` 0, no file
+seen), so still unproven on a real scan. That the mesh was made in parts follows from the code (the model is
+over `MESH_WHOLE_MAX_BRICKS`), but no log line showed it: the line was written at DEBUG and the app's log
+starts at INFO. So whether the old crash was memory or a size limit inside Open3D stays open.
+
+**Change.** The final mesh (`extract_mesh(ordered=True)`) now says at INFO "confidence TSDF: meshing N blocks
+in K parts of at most M"; a live snapshot still writes nothing (`test_a_live_snapshot_logs_nothing`).
+`test_recon_mesh_parts`: 19 passed on the processor and on the card (Radeon 680M); the guard failed before.
+
+**Seen on this scan, not fixed.** The front of the engine is as uneven at 1 mm as at 2 mm. Straighten: 270
+keyframes, 48 loop candidates, 36 refused for too little depth in one of the two frames, 8 for too few
+matching points, 4 accepted, all short (residual before 0.77 mm max); it kept the tracked path
+("depth_disagrees": 3 of 25 pairs against, fit 0.621 against 0.618). The laser-curve step was skipped at 130
+crossings (it needs 150). The laser-point refine moved 29 % of 4.4 M points (residual median 0.550 to 0.373
+mm) and held back 41 %. So on a 0.6 m object scanned for 9.5 minutes no step joined passes that came back
+after a long way round; that is the next thing to work on for large objects.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

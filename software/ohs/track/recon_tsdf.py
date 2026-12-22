@@ -3095,7 +3095,7 @@ class ConfidenceTsdf:
         needed and what was free (never an empty mesh)."""
         empty = (np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 3)))
         extra = (np.zeros(0, np.float32),) * (int(with_sigma) + int(with_looks))
-        raw = self._marching_cubes(self._threshold(weight_threshold)) if self.n_integrated else None
+        raw = self._marching_cubes(self._threshold(weight_threshold), tell=ordered) if self.n_integrated else None
         if raw is None:
             return (*empty, *extra)
         V, F, N, C = raw
@@ -3195,10 +3195,11 @@ class ConfidenceTsdf:
             total, total * MESH_BYTES_PER_BRICK / 2 ** 30, free / 2 ** 30, "" if after is None else f" after: {after}")
         return budget
 
-    def _marching_cubes(self, thr: float) -> tuple | None:
+    def _marching_cubes(self, thr: float, tell: bool = False) -> tuple | None:
         """``(V float64, F int64, N float64, C float32)`` of Open3D's marching cubes in its own order (C: the colour,
         ``(sigma, looks, weight sum) / 255``), or None when there is no surface: of the whole grid when it fits
-        (:meth:`_mesh_plan`), else in parts (:meth:`_parts`, joined: the same mesh)."""
+        (:meth:`_mesh_plan`), else in parts (:meth:`_parts`, joined: the same mesh). ``tell``: a mesh made in parts is
+        said in the log at INFO (the final mesh; a live snapshot stays silent)."""
         import open3d as o3d
         import open3d.core as o3c
 
@@ -3224,12 +3225,12 @@ class ConfidenceTsdf:
                 vbg = mesh = None
                 e.__traceback__ = None  # its frames would hold the failed grid while a new error is passed on
                 budget = self._mesh_plan(after=e)
-        parts = list(self._parts(o3d, o3c, budget, thr))
+        parts = list(self._parts(o3d, o3c, budget, thr, tell=tell))
         if not parts:
             return None
         return _join_parts(parts)
 
-    def _parts(self, o3d: Any, o3c: Any, budget: int, thr: float, points: bool = False):
+    def _parts(self, o3d: Any, o3c: Any, budget: int, thr: float, points: bool = False, tell: bool = False):
         """Each part's surface (module docstring, "Meshing"): ``(V f32, F int64, joint, keys, P, N, C)``. Meshes:
         ``V`` / ``N`` / ``C`` of the vertices its own triangles ``F`` use (``P`` is ``V``), ``joint`` those another
         part may share and ``keys`` their identity (:func:`_part_mesh`). Points (``points``): ``P`` / ``N`` / ``C``
@@ -3238,8 +3239,8 @@ class ConfidenceTsdf:
         rows = self._host_live_rows()
         keys = np.concatenate([self._keys[:n], self._row_keys(rows)]).astype(np.int64)
         boxes = _mesh_boxes(keys, budget)
-        log.debug("confidence TSDF: meshing %d blocks in %d parts of at most %d", len(keys), len(boxes),
-                 max(len(b[2]) for b in boxes))
+        (log.info if tell else log.debug)("confidence TSDF: meshing %d blocks in %d parts of at most %d", len(keys),
+                                          len(boxes), max(len(b[2]) for b in boxes))
         del keys
         vs = float(self.voxel_mm)
         for lo, hi, sel in boxes:

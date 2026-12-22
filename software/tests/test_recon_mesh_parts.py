@@ -116,9 +116,11 @@ def _same(a: tuple, b: tuple) -> None:
         assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes()
 
 
-def _parts_said(caplog) -> int:
+def _parts_said(caplog, final: bool = False) -> int:
     said = [r.getMessage() for r in caplog.records if "parts of at most" in r.getMessage()]
     assert said, "the mesh was not made in parts"
+    if final:  # the final mesh says so in the app's log (INFO): on a real scan that line is the only proof
+        assert all(r.levelno == logging.INFO for r in caplog.records if "parts of at most" in r.getMessage())
     return int(said[-1].split(" in ")[1].split()[0])
 
 
@@ -133,7 +135,7 @@ def test_parts_make_the_same_mesh(scene, small_parts, caplog, budget):
     small_parts(budget, m)
     with caplog.at_level(logging.DEBUG, logger=RT.log.name):
         got = m.extract_mesh(with_sigma=True, with_looks=True)
-    assert _parts_said(caplog) > (3 if budget == 400 else 20)
+    assert _parts_said(caplog, final=True) > (3 if budget == 400 else 20)
     _same(got, whole)
     _same(m.extract_mesh(), whole[:3])
 
