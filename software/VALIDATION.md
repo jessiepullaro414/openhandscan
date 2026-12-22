@@ -13110,6 +13110,17 @@ and surface within 15 mm of each other is then not always the same surface (the 
 pipe beside a wall). So 4 mm is an upper figure; the laser block table above (median 1.04 mm, p90 3.78) is the
 fairer one. Both say the same thing: passes far apart in time do not agree to 1 mm.
 
+**Picture features cannot tie them either (same day).** SIFT features in the left pictures (laser lines
+masked), lifted to 3D with each frame's own depth and fitted rigidly, agree with the tracked path to 0.46 mm
+for frames 2-5 s apart inside one piece (11 to 24 of 55 pairs with 30 inliers or more), so the method works on
+these pictures. Between the early and the late group: 0 of 181 pairs reach 30 inliers (median 0 to 1), also
+with a looser mask and for the 120 pairs that share most. The reason, measured directly: of all 25,200
+early-late frame pairs none shares 30 % of a frame's surface and three share 20 %, all at 50 deg or more
+between the two views (back-to-back pieces: up to 72 %). The early pass looks along the deck end, the late
+one at the block's side. So this recording holds nothing that could tie those passes, by shape or by picture;
+only the chain of neighbouring pieces connects them, and a chain carries its error along. What would let a
+tie work is surface seen again from roughly the same direction (within about 30 deg) with real overlap.
+
 **Decisions.**
 
 - Pieces are not built into Make mesh. They help where the passes share surface seen alike (one area, a few
