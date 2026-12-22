@@ -13042,6 +13042,87 @@ and depth steps. So the next work is: after a long loss start a new piece of the
 whole-model match, and judge the fit on well-measured surface; the same agreement test can then judge a
 stretch this search brings back.
 
+## Fitting short pieces of one scan to each other: good on one area, not on the whole engine (2026-12-23)
+
+No code changed. This records an experiment run by hand on the laptop (RTX 3070 Ti) with tools already in the
+repository, and why it is not built into Make mesh. The question came from the owner's whole-engine scan
+(`scan-20261221-224239`, 568 s, 16,706 frames), where passes over the same surface sit 3-10 mm apart, and from
+the front-of-engine scan (`scan-20261222-004226`, first 205 s). Each short stretch of either scan is smooth on
+its own; the roughness is in how stretches are placed against each other.
+
+**The method.** Cut the scan into pieces of 12 s (360 frames), make each piece its own 1 mm mesh, fit the pieces
+to each other with `ohs.align.many.align_many` (`same_setup=True`, start = the tracked path) and fuse all frames
+again at the fitted poses with `ohs.align.merge.merge_scans`. Judged by laser points in 15 s or 30 s blocks
+against the laser points of the other blocks (`tools/laser_pass_check.py` and a block table of the same kind),
+and by the water pump pulley against the calipers (middle step 72.37 mm, first step 26.99 mm).
+
+**Front of the engine, 205 s, one area: it works.** 16 pieces, 75 of 120 pairs accepted (fit 0.245-0.695 mm).
+Laser blocks move 2.00 -> 0.50 mm onto the rest (13 of 16 come together); the tool reads median 0.702 -> 0.486
+mm, p90 1.701 -> 1.167, points within 1 mm 18,348 -> 23,531 (a second seed: 0.700 -> 0.486, 1.668 -> 1.164).
+The pulley reads 72.32 / 27.22 mm across opposite sides, the narrowest spread of all versions (app result
+72.39 / 26.52). The fitted path is 0.3 % longer and about 2 mm bent against the tracked one; which is right is
+not known. The fused mesh is not smoother at edges: the rough band at the pulley is a groove that three steep
+views bridge with a lid, a separate problem (no per-pixel rule found: leaving out views steeper than 70 / 65
+deg loses 18 / 27 % of the surface; "seen through by 5 frames" flags one good pixel in five).
+
+**Whole engine, 568 s: it does not work.** 47 pieces. Nine could not be made by tracking the 12 s again (seven
+lost tracking at the second frame, a cold start on patchy depth); fusing those at the app path's own poses made
+all nine. Three fits:
+
+| fit | links | pieces placed | worst link | blocks over 1.5 mm (of 19) | blocks worse by > 0.5 mm |
+|---|---|---|---|---|---|
+| usual limits (fit 0.7 mm, overlap 0.15), 38 pieces | 74 of 152 | 6 groups that never join | - | - | - |
+| relaxed (1.0 mm, 0.07), 38 pieces | 135 of 152 | all | 3.65 mm | not counted | 30 s and 60 s |
+| usual limits, 47 pieces, links over 1.5 mm dropped | 103 of 210 | all, one group | 1.34 mm | 12 -> 8 | 30 s (+2.87), 60 s (+2.06) |
+
+- Relaxed: the blocks at 0, 270 and 540 s come from 9.2 / 4.2 / 8.3 mm to 1.2 / 0.7 / 1.7 mm, but the block at
+  30 s (the group of pieces from 48 to 96 s) goes from 8 to 17 mm. The pulley reads 76.92 / 30.10 mm with doubled walls. Scale +0.45 %, 5.8 mm RMS
+  left after one similarity. `align_many` itself says "That is a lot: look at the scans together before merging".
+- Usual limits with all 47: over all blocks the median goes 1.57 -> 1.04 mm and p90 5.64 -> 3.78, but the
+  blocks at 30 and 60 s get worse (median 1.57 -> 4.44 and 3.64 -> 5.70 mm). Scale +0.29 %, 5.3 mm RMS left.
+  The pulley from the six pieces that see it has single walls and reads 73.94 / 27.36 mm across opposite
+  sides: no better than the app result (72.33 / 27.15).
+- `tools/laser_pass_check.py` passes both fits (0.794 -> 0.602 and 0.803 -> 0.582 mm median, p90 down, more
+  points within 1 mm). Its numbers are over the whole scan, so a group that gets worse hides in them.
+
+**Why.** The early pieces over the front (48-96 s) agree with each other to about 1 mm. The late pieces over
+the same surface (312-372 s, 444 s) sit 6-8 mm from them and no pair of them can be fitted: overlap 0-10 %
+within 1 mm, results "not sure" with rivals 130-290 mm away. Nothing ties the two groups, so the graph closes
+its loops through other chains and carries 10-16 mm of correction past them. Two independent ties were tried
+and compared: the two groups merged and fitted as wholes (refused: 7 % overlap, fit 0.912 mm; move 12.8 mm /
+3.2 deg) and the early group's laser points registered to the late group's laser points (11 % within 1 mm;
+move 14.6 mm / 5.7 deg). The two moves differ by 17.2 mm and 4.3 deg, and four further registrations of the
+same blocks each find another place (differences 4.5-44 mm). With 7-12 % of the points carrying a fit, each
+fit finds its own place.
+
+**All pairs.** Every pair of pieces with 15 % of the smaller one within 15 mm of the other, median distance
+between them:
+
+| time apart | pairs | start (app path) | fitted | over 1.5 mm, fitted |
+|---|---|---|---|---|
+| next piece (12 s) | 46 | 1.03 mm | 0.71 mm | 7 |
+| 2-4 pieces | 86 | 1.96 mm | 1.46 mm | 42 |
+| over 1 min | 338 | 5.96 mm | 4.11 mm | 282 |
+
+The fit closes the short range and only reduces the long range. One caution on the last row: the measure was
+checked on back-to-back pieces only, which see the same surface; pieces a minute apart look from other sides,
+and surface within 15 mm of each other is then not always the same surface (the two faces of a bracket, a
+pipe beside a wall). So 4 mm is an upper figure; the laser block table above (median 1.04 mm, p90 3.78) is the
+fairer one. Both say the same thing: passes far apart in time do not agree to 1 mm.
+
+**Decisions.**
+
+- Pieces are not built into Make mesh. They help where the passes share surface seen alike (one area, a few
+  minutes) and fail where they do not (a large object in one long scan), and no check found so far tells a
+  good fit from a bad one without the per-block table.
+- Any later path change is judged per block (every 30 s block against the rest, none worse by more than 0.5
+  mm) and by pairs over a minute apart, not only by whole-scan medians. The loop check on accepted links and
+  the tool's whole-scan numbers both passed a fit that made two blocks 2-3 mm worse.
+- Not explained: why the same surface seen a few minutes apart shares so few points within 1 mm even at the
+  best fit. Path drift alone would leave surfaces that fit once moved. The next measurement leaves the path
+  out: depth against the laser points of the same frame, by time through the scan, by distance and by place
+  in the picture.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
