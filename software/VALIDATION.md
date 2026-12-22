@@ -13195,6 +13195,12 @@ and at the best fit three quarters of the shared surface still differs by more t
   2026-12-17 trial that let the laser sheets follow time was not better on every scan; this is a different,
   tied model (one angle, both upright lasers). It is tested first by camera depth against camera depth on a
   scan where pieces do fit (front of engine), not built on this evidence alone.
+  **That test (same day): no gain, not built.** The 16 pieces of the front-of-engine scan remade with each
+  piece's own turn (-1.02 to +0.29 px) and fitted with the same `align_many` run, original against turned:
+  pairs accepted 75 / 70 of 120; fit 0.567 / 0.575 mm; link disagreement median 0.561 / 0.573, p90 1.776 /
+  1.695 mm; pieces 2-4 apart 0.981 / 1.025 mm between them (50.5 / 49.5 % within 1 mm), a minute or more apart
+  1.779 / 1.712 mm; pulley across sides 72.32 / 72.19 and 27.22 / 27.11 mm (calipers 72.37 / 26.99). Camera
+  depth against camera depth does not move, so the term stays recorded and the correction is not built.
 - The whole-engine recording is not brought together by anything tried: Straighten with fuller clouds, pieces
   fitted with usual or relaxed limits, a loop check, group and laser ties, and this turn.
 - Checks that use the laser lines as truth carry this term too: a block's laser points can sit up to about
