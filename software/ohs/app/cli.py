@@ -574,6 +574,17 @@ def _frames_text(step: int, rate: float | None, max_rate: float) -> str:
     return s + f" ({rate:.0f} fps recording" + (f", {rate / step:.0f} a second)" if step > 1 else ")")
 
 
+def brick_dir_for(rec: Path, out: Path) -> Path:
+    """Where ``ohs process`` lets the mesh model's bricks wait in a file when the computer's memory is short
+    (``ProcessParams.brick_dir``; ohs.track.recon_tsdf, "Bricks on disk"): the output folder itself, unless it lies in
+    the recording's folder (the default ``<recording>/result`` does), then the folder that holds the recording. Either
+    way beside the results, on their drive, never inside the recording."""
+    r, o = Path(rec).resolve(), Path(out).resolve()
+    if o == r or r in o.parents:
+        return r.parent
+    return o
+
+
 def _run_process(cfg: Any, rec: Path, out: Path, *, mode: str, calib: Any = None, voxel: float | None = None,
                  step: int | None = None, poisson: bool = False, start: int = 0, stop: int | None = None,
                  motion: float | None = None, max_gap: int | None = None, quality: str = "standard") -> int:
@@ -594,7 +605,14 @@ def _run_process(cfg: Any, rec: Path, out: Path, *, mode: str, calib: Any = None
                            export=tuple(cfg.process.export), poisson=bool(poisson or cfg.process.poisson),
                            frame_motion_deg=float(cfg.process.frame_motion_deg if motion is None else motion),
                            frame_max_gap=int(max_gap or cfg.process.frame_max_gap), max_frame_rate=max_rate,
-                           self_calibrate=bool(cfg.process.self_calibrate))
+                           self_calibrate=bool(cfg.process.self_calibrate),
+                           brick_dir=str(brick_dir_for(rec, out)))
+    from ohs.track.recon_tsdf import sweep_brick_files  # noqa: PLC0415
+
+    try:  # a file an earlier run left there (a process that stopped on the way) goes first
+        sweep_brick_files(params.brick_dir)
+    except OSError:
+        pass
     if not getattr(cfg.process, "sheet_check", True):  # [process] sheet_check (on by default: ProcessParams' own)
         import dataclasses  # noqa: PLC0415
 

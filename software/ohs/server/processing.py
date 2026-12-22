@@ -2671,6 +2671,11 @@ class ProcessManager:
         # the passes at given poses use the folder only if it did
         if dc is not None and (poses is None or dc["usable"]):
             params = dataclasses.replace(params, depth_cache_dir=str(dc["dir"]))
+        # the mesh model's bricks wait in a file in the projects folder when the computer's memory is short (a dot file:
+        # in no project, so no disk use, free space, trash or download sees it), removed with the model; left-over
+        # ones (an app that stopped) go first, never one of a model that is running
+        safe_call("removing left-over bricks of the mesh model", self.sweep_brick_files)
+        params = dataclasses.replace(params, brick_dir=str(self.st.projects.root))
         if poses is None:  # X4s: the tracked pass mends the calibration, the later ones use what it used
             params = dataclasses.replace(params, self_calibrate=quality != "preview" and bool(
                 getattr(self.st.cfg.process, "self_calibrate", False)),
@@ -3429,12 +3434,21 @@ class ProcessManager:
             log.info("removed left-over kept depth: %s", ", ".join(d.name for d in gone))
         return gone
 
+    def sweep_brick_files(self) -> list[Path]:
+        """Remove the mesh model's left-over brick files (``.mesh_bricks.*.bin``, :func:`ohs.track.recon_tsdf.
+        sweep_brick_files`) in the projects folder: those of a process that is not running, and this app's that no
+        model holds. Returns what was removed."""
+        from ohs.track.recon_tsdf import sweep_brick_files  # noqa: PLC0415
+
+        return sweep_brick_files(self.st.projects.root, alive=_pid_alive)
+
     def recover_remakes(self) -> int:
         """At start: put right every run's folder (``.remake-*``) an app that stopped left in a scan
         (:func:`recover_remake`); returns how many there were. The left-over depth of the runs (``.depth_cache.*``)
         goes too."""
         root = Path(self.st.projects.root)
         safe_call("removing left-over kept depth", self.sweep_depth_caches)
+        safe_call("removing left-over bricks of the mesh model", self.sweep_brick_files)
         n = 0
         if not root.is_dir():
             return 0

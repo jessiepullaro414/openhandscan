@@ -214,6 +214,12 @@ class ProcessParams:
     # folder of the run's own (Make mesh: one per job, removed at its end) where each tracked frame's depth is kept for
     # the later passes of the same run, which read it instead of matching again. None: off
     depth_cache_dir: str | None = None
+    # waiting bricks on disk (ohs.track.recon_tsdf, "Bricks on disk"; 2026-12-22): a folder where the mesh model's bricks
+    # wait in a file when the computer's memory cannot take more (made only then, removed with the model). Make mesh
+    # gives the projects folder (ohs.server.processing sweeps left-over files there). None: no file, a move without
+    # memory is refused as before. A place, not a setting: two passes that differ only in it make the same result, so
+    # it is left out of the comparison of two ProcessParams
+    brick_dir: str | None = field(default=None, compare=False)
     #: the next frame's depth is begun while a frame is tracked (pipeline "Depth one frame ahead"): the same depth,
     #: poses and model, a shorter pass on a graphics card (RUST_PLAN step B, measured 2026-12-19). Only in a tracked
     #: pass. ``OHS_MESH_AHEAD=0`` in the environment turns it off without a setting
@@ -1146,6 +1152,8 @@ def process_recording(
     out.mkdir(parents=True, exist_ok=True)
 
     pipe = FramePipeline(calib, p.pipeline)
+    if p.brick_dir and pipe.has_confidence:  # waiting bricks on disk when the memory is short (ProcessParams.brick_dir)
+        pipe.markerless.spill_dir = str(p.brick_dir)
     dcache = None
     dcache_off: dict[str, Any] | None = None
     if p.depth_cache_dir and poses is None and not pipe.depth_same_at_given_poses():

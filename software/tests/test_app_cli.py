@@ -243,6 +243,7 @@ def _process_stub(calls: list) -> types.ModuleType:
         frame_max_gap: int = 4
         max_frame_rate: float = 0.0
         self_calibrate: bool = False
+        brick_dir: str | None = None
 
     def process_recording(rec_path, out_dir, calib=None, params=None, progress=None):
         calls.append({"rec": Path(rec_path), "out": Path(out_dir), "calib": calib, "params": params})
@@ -280,6 +281,25 @@ def test_process_calls_process_recording(tmp_path, capsys):
     assert "mesh.stl" in cap.out and "frames: 4 processed, 3 tracked (75%)" in cap.out and "laser points: 99" in cap.out
     assert "4/4 100%" in cap.err and "lost: jump" in cap.err  # progress bar, zero-based k shown as k + 1
     assert "cleaning:" not in cap.out  # a report without a cleaning block says nothing of it
+
+
+def test_process_gives_a_folder_for_the_bricks_beside_the_results(tmp_path, capsys):
+    """``ohs process`` lets the mesh model's bricks wait in a file when the memory is short (ProcessParams.brick_dir):
+    in ``--out DIR`` when given, else (``<recording>/result`` lies in the recording) in the folder that holds the
+    recording, never inside the recording; a file a stopped process left there is swept first."""
+    calls: list = []
+    rec = _tiny_recording(tmp_path / "scans" / "rec", nominal_calibration((160, 100)), meta={"mode": "markers"})
+    left = tmp_path / "scans" / ".mesh_bricks.999999.0.bin"  # of a process that ended (no such id runs)
+    left.write_bytes(b"x")
+    with stub_modules(pipeline=make_stub_pipeline(), process=_process_stub(calls)):
+        assert cli.main(["process", str(rec)]) == 0
+        assert cli.main(["process", str(rec), "--out", str(tmp_path / "elsewhere" / "o2")]) == 0
+        assert cli.main(["process", str(rec), "--out", str(rec / "deep" / "o3")]) == 0
+    got = [Path(c["params"].brick_dir) for c in calls]
+    assert got == [(tmp_path / "scans").resolve(), (tmp_path / "elsewhere" / "o2").resolve(),
+                   (tmp_path / "scans").resolve()]
+    assert not left.exists()
+    assert cli.brick_dir_for(rec, rec) == (tmp_path / "scans").resolve()
 
 
 def test_process_summary_says_what_the_cleaning_did():

@@ -12852,6 +12852,59 @@ where a model that meshed before was refused; both are fixed with guard tests th
 - Not yet run on the two recordings that crashed (they are on the laptop): that run is the proof still owed.
 - Outside this change: the tracking model's mesh, the live preview's worker and `points()` still build one grid.
 
+## Bricks that do not fit in memory wait in a file on disk (2026-12-22)
+
+**Why.** After the change above a whole engine at 1 mm still cannot be made on a PC with 32 GB: the model is
+about 500,000 bricks (16 GB at 32.8 KB a brick), the card holds 131,056 of them, and when the computer's memory
+has no room for the rest the move is refused and new surface is no longer fused (on the owner's 568 s scan from
+about frame 9,400 of 16,706).
+
+**The change** (`ohs/track/recon_tsdf.py`, `ohs/app/process.py`, `ohs/app/cli.py`, `ohs/server/processing.py`).
+When a move of bricks off the card finds no room in the computer's memory, and the model was given a folder,
+the bricks go to a file `.mesh_bricks.<process id>.<n>.bin` there and come back from it exactly as they went.
+- Only Make mesh gives a folder: the app the projects folder, `ohs process` the folder that holds the
+  recording (or `--out` when that lies outside the recording). Never inside a recording. The live scan, fine
+  walls and the merge give none and are unchanged. A scan that fits in memory never touches the file.
+- The file grows in steps of 16,384 bricks, each after a check of the free disk space: the step plus a margin
+  of the larger of 8 GB and half the PC's memory must be free (the file is written exactly when memory is
+  short, usually on the system drive, where Windows may then grow its page file). With too little disk, or a
+  drive that cannot be reached, the move is refused as before, counted and logged with the figures.
+- Bricks coming back are read before the model changes, so a read that fails or ends early raises with the
+  model exactly as it was. The file is removed when the model is closed, reset or dropped, after an error or a
+  cancelled job, and at exit; a file left by a killed run is swept at the next Make mesh or `ohs process`
+  (never one of a running process).
+- `capacity_status()` gains `on_disk` and `disk_mb`. Log lines only; no sentence of the app changed.
+
+**Measured.** A move of 16,382 bricks (512 MB) to the file: 0.45 s to write and 0.07 s to flush, 0.16 s to read
+back (warm cache, this PC's NVMe drive); extrapolated 15 to 35 s more for a scan that moves 300,000 bricks. Not
+measured: a cold read, and a real 500,000-brick scan.
+Graphics card (Radeon 680M, no driver timeout): 300 frames of the simulated piston stack processed three times
+from the same tree: with room for all on the card (10,047 bricks), with a pool of 4,500 and the rest waiting in
+memory (5,701 bricks, 13 moves, 1,605 brought back), and the same with the free memory said to be 0 so that
+they wait on disk (5,701 bricks, 491.5 MB). `mesh.ply`, `mesh.stl`, `laser_points.ply` and `trajectory.csv`
+are the same files byte for byte in all three; nothing refused; no file left. (A first run with a pool of 3,000
+refused 66 bricks in both the memory and the disk run, which were again equal to each other: that pool was
+smaller than six of the frames need, a limit of the test and not of the change.)
+Tests on the card: test_recon_bricks_on_disk 16, test_process_bricks_on_disk 1, test_recon_pool_spill 18 (final
+code); test_recon_mesh_parts 19, test_track_recon_tsdf 32, test_recon_pool_full 4, test_recon_host_growth 3,
+test_recon_pool_growth 12, test_server_mesh_worker 29 passed (the code one hunk earlier). On the processor:
+test_recon_bricks_on_disk 16 (final code); test_process_bricks_on_disk 1, test_server_bricks_on_disk 2,
+test_app_cli 49, test_server_presets 6, test_recon_pool_spill 15 (3 skipped), test_recon_mesh_parts 19,
+test_recon_host_growth 3, test_recon_pool_full 4, test_server_depth_cache 9, test_server_remake 12,
+test_server_error_words 104 passed.
+The new tests fail before the change (16 + 1 + 2 + 1 in `test_app_cli`); two independent review passes, no
+must-fix left; their findings (a failed read left the model half changed; a margin of 2 GB; the bricks coming
+back held twice) are fixed and guarded.
+
+**Found on the way, not fixed here.** On the processor path a pass with the confidence model is not repeatable
+byte for byte: four runs gave four `mesh.ply` files, with only the model's `snh2` channel (the sigma sum)
+differing; trajectory and laser points were identical. So the mesh's sigma differs in its last bits from run
+to run there. The new process test therefore compares every channel but that one on the processor.
+
+**Limits.** Not yet run on the owner's recording. Meshing a 500,000-brick model still needs about 4 GB for the
+joined mesh. Without a graphics card `recon="auto"` is the Open3D model, which has no file. Whole-grid meshing
+of a model at or under 131,056 bricks while memory is short may lean on the page file, as before.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

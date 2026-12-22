@@ -19,6 +19,21 @@ memory leaves the pool as it was, and the surface that needed the room is refuse
 ``no_memory`` in :meth:`ConfidenceTsdf.capacity_status` (ENGINE_PLAN SR8). A frame allocates the bricks its depth band ``[d - trunc,
 d + trunc]`` reaches, sampled about every 2.5 mm across the image (every 4th pixel at 1280 px width)
 and at three depths (the spacing grows with the voxel size, so the samples per brick stay the same).
+**Bricks on disk** (2026-12-22; ``spill_dir``, given by Make mesh's passes, never by the live scan). A model larger
+than the pool's share moves its coldest bricks to a table in the computer's memory (``resident_bricks``); when that
+memory cannot take more (:meth:`ConfidenceTsdf._host_reserve`: the free memory asked, or an allocation failed) and the
+model has a folder, the rest go to a file there (``.mesh_bricks.<process id>.<n>.bin``) and come back from it when the
+scan reaches them again, byte for byte as they went: the model and its mesh are the ones made with room for all, and a
+scan's size is bounded by the disk. The file is made at the first such move (a scan that fits makes none), grows by
+segments of ``DISK_SEG_ROWS`` bricks after the disk was asked for the growth and a margin more
+(:func:`disk_margin_bytes`: at least 8 GB, or half the physical memory), reuses freed rows, keeps its size, is read
+and written a piece at a time (a move's piece, a meshing piece of ``MESH_PIECE_BRICKS``), and is removed with the model
+(:meth:`ConfidenceTsdf.close`, a reset, or a model dropped); one a stopped process left is swept
+(:func:`sweep_brick_files`). Only when the disk is short too (or the drive cannot be reached, or a write fails) is the
+move refused, as a move without memory always was (``no_memory``, every refused brick counted), with both figures in
+the log. Bricks coming back from the file are read before the model changes (:meth:`ConfidenceTsdf._disk_prefetch`):
+a read that fails is raised with the model as it was. :meth:`ConfidenceTsdf.download` reads the whole model, the file
+included, into memory: for small models only (the fine walls' own model; never the main model of a long scan).
 **The block search** (``block_search``, OFF by default, ``ConfidenceTsdf(block_search=True)`` turns it on;
 ENGINE_PLAN SR1; off because a feature narrower than a voxel is then fused as free space in more frames and can be
 lost, until a voxel reads more than one pixel): each sample stands for a block of
@@ -211,9 +226,14 @@ either. Not thread-safe.
 """
 from __future__ import annotations
 
+import itertools
 import logging
+import os
+import shutil
 import time
-from typing import Any
+import weakref
+from pathlib import Path
+from typing import Any, Callable
 
 import numpy as np
 
@@ -290,6 +310,20 @@ MESH_MAX_PART_BRICKS = 65536
 # the table of the bricks in the computer's memory grows by half of itself, but by at most this many rows at once (1 GB
 # at 16 channels): its growth's headroom is checked against the free memory with each move (_host_reserve)
 HOST_GROW_ROWS = 2 * 16384
+# Waiting bricks on disk (module docstring, "Bricks on disk"; 2026-12-22): a model given a folder (``spill_dir``) sends
+# the bricks the computer's memory cannot take to a file there. Rows of the table from DISK_ROW0 on are the file's rows
+# (row - DISK_ROW0). The file grows by segments of DISK_SEG_ROWS rows (one move's worth), laid out channel after channel
+# within a segment so that a channel of consecutive rows is one read or write; it is read and written in runs of
+# consecutive rows. Before it grows the disk must have the growth and the margin (disk_margin_bytes) free
+# (disk_free_bytes). The margin: the larger of DISK_MARGIN_MIN_BYTES and DISK_MARGIN_MEMORY_SHARE of the physical memory,
+# since the file is written exactly when the memory is exhausted, usually on the system drive, where Windows then grows
+# its page file (by up to the memory's size, and a share of it is the likely growth) and a recording may be writing
+DISK_ROW0 = 1 << 40
+DISK_SEG_ROWS = MOVE_PIECE_BRICKS
+DISK_MARGIN_MIN_BYTES = 8 << 30
+DISK_MARGIN_MEMORY_SHARE = 0.5
+BRICK_FILE_PREFIX = ".mesh_bricks."  # <folder>/.mesh_bricks.<process id>.<number>.bin (sweep_brick_files)
+BRICK_FILE_SUFFIX = ".bin"
 # mesh_sigma_terms works out the 2-ring of this many vertices at a time on a larger mesh (the same values; measured
 # 2026-12-21: the whole 2-ring at once took ~1.4 KB a vertex at its peak, 15 GB for a mesh of 347,000 bricks)
 SIGMA_ROWS = 1 << 18
@@ -1125,6 +1159,269 @@ def pixel_weights(depth: np.ndarray, sigma: np.ndarray | None, trunc_mm: float) 
     return w, np.where(valid, s * s, np.float32(0.0)).astype(np.float32)
 
 
+# ---------------------------------------------------------------------- waiting bricks on disk (module docstring)
+_LIVE_BRICK_FILES: set[str] = set()  # this process's brick files in use (sweep_brick_files spares them)
+_brick_file_ids = itertools.count()
+
+
+def disk_free_bytes(folder: str | os.PathLike) -> int | None:
+    """The free space (bytes) of the drive of ``folder``, or None when it cannot be asked."""
+    try:
+        return int(shutil.disk_usage(folder).free)
+    except (OSError, ValueError):
+        return None
+
+
+def physical_memory_bytes() -> int | None:
+    """The computer's physical memory (bytes), or None where it cannot be asked."""
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+
+        class _Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total_phys", ctypes.c_ulonglong),
+                        ("avail_phys", ctypes.c_ulonglong), ("total_page", ctypes.c_ulonglong),
+                        ("avail_page", ctypes.c_ulonglong), ("total_virtual", ctypes.c_ulonglong),
+                        ("avail_virtual", ctypes.c_ulonglong), ("avail_ext", ctypes.c_ulonglong)]
+
+        s = _Status()
+        s.length = ctypes.sizeof(_Status)
+        try:
+            return int(s.total_phys) if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)) else None
+        except Exception:  # noqa: BLE001
+            return None
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def disk_margin_bytes() -> int:
+    """What the brick file leaves free on its disk (module docstring, "Bricks on disk"): the larger of
+    ``DISK_MARGIN_MIN_BYTES`` and ``DISK_MARGIN_MEMORY_SHARE`` of the physical memory."""
+    mem = physical_memory_bytes()
+    return max(int(DISK_MARGIN_MIN_BYTES), int(DISK_MARGIN_MEMORY_SHARE * mem) if mem else 0)
+
+
+def _drop_brick_file(state: dict) -> None:
+    """Close and remove a brick file (also as the finalizer of a model dropped without :meth:`ConfidenceTsdf.close`:
+    it holds no reference to its owner). A file that cannot be removed now is left to :func:`sweep_brick_files`."""
+    f = state.pop("f", None)
+    if f is not None:
+        try:
+            f.close()
+        except OSError:
+            pass
+    p = state.pop("path", None)
+    if p is None:
+        return
+    _LIVE_BRICK_FILES.discard(str(p))
+    for k in range(3):  # Windows: a scanner of the disk may hold a file just closed for a moment
+        try:
+            os.remove(p)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            if k == 2:
+                log.warning("confidence TSDF: the file of the bricks on disk could not be removed (%s); it is removed "
+                            "at the next start", e)
+            else:
+                time.sleep(0.1)
+
+
+def _process_alive(pid: int) -> bool:
+    """Whether a process with this id runs now (the system's own call; as ``ohs.server.processing._pid_alive``, which
+    the engine does not import)."""
+    pid = int(pid)
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def sweep_brick_files(folder: str | os.PathLike, alive: Callable[[int], bool] | None = None) -> list[Path]:
+    """Remove the brick files (``BRICK_FILE_PREFIX``) in ``folder`` that no model uses: those of a process that is no
+    longer running (``alive(pid)`` False, default :func:`_process_alive`: one that stopped on the way leaves its file)
+    and this process's that no model holds. Spared: this process's files in use and those of another process that is
+    alive; a name without a process id is left as it is. Returns what was removed."""
+    alive = _process_alive if alive is None else alive
+    gone: list[Path] = []
+    d = Path(folder)
+    if not d.is_dir():
+        return gone
+    me = os.getpid()
+    for p in sorted(d.glob(BRICK_FILE_PREFIX + "*" + BRICK_FILE_SUFFIX)):
+        try:
+            pid = int(p.name[len(BRICK_FILE_PREFIX):].split(".")[0])
+        except ValueError:
+            continue
+        if (pid == me and str(p) in _LIVE_BRICK_FILES) or (pid != me and alive(pid)):
+            continue
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            os.remove(p)
+        except OSError:
+            continue
+        gone.append(p)
+    if gone:
+        log.info("removed left-over files of the mesh model's bricks: %s", ", ".join(p.name for p in gone))
+    return gone
+
+
+def _row_runs(rows: np.ndarray, seg: int) -> list[tuple[int, int]]:
+    """``(start, end)`` of the runs of consecutive ``rows`` (ascending) that stay within one segment of ``seg``."""
+    if not len(rows):
+        return []
+    cut = np.flatnonzero((np.diff(rows) != 1) | (rows[1:] // seg != rows[:-1] // seg)) + 1
+    b = np.concatenate([[0], cut, [len(rows)]]).tolist()
+    return list(zip(b[:-1], b[1:]))
+
+
+class _BrickFile:
+    """The bricks waiting on disk: a file of rows in ``folder``, each row a brick's ``channels`` (4-byte words, written
+    and read as bytes: what comes back is what went), with the free rows listed and the rows' keys kept in memory
+    (12 bytes a brick). Made with nothing in it; it grows by whole segments (``DISK_SEG_ROWS`` rows, laid out channel
+    after channel) after the disk was asked (:meth:`reserve`); freed rows are used again, and the file keeps its size
+    until :meth:`close` (or the finalizer) removes it."""
+
+    def __init__(self, folder: str | os.PathLike, channels: tuple[str, ...]) -> None:
+        self.folder = Path(folder)
+        self.channels = tuple(channels)
+        self.ci = {c: i for i, c in enumerate(self.channels)}
+        self.cb = NVOX * 4  # one channel of a brick (bytes)
+        self.seg = max(1, int(DISK_SEG_ROWS))
+        self.cap = 0  # rows the file may hold (the disk was asked for them)
+        self.free = np.zeros(0, dtype=np.int64)
+        self.keys = np.zeros((0, 3), dtype=np.int32)
+        self.live = 0
+        self.last_free: int | None = None  # the disk's free bytes when last asked (reserve)
+        self._state: dict = {}
+        for _ in range(100):
+            p = self.folder / f"{BRICK_FILE_PREFIX}{os.getpid()}.{next(_brick_file_ids)}{BRICK_FILE_SUFFIX}"
+            try:
+                self._state["f"] = open(p, "x+b", buffering=0)  # noqa: SIM115 - held until close
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError(f"no new file name for the bricks on disk in {self.folder}")
+        self.path = p
+        self._state["path"] = p
+        _LIVE_BRICK_FILES.add(str(p))
+        self._fin = weakref.finalize(self, _drop_brick_file, self._state)
+
+    def _size(self) -> int:
+        f = self._state.get("f")
+        return 0 if f is None else int(os.fstat(f.fileno()).st_size)
+
+    @property
+    def nbytes(self) -> int:
+        """The file's size (bytes; 0 when it cannot be asked: a drive gone)."""
+        try:
+            return self._size()
+        except OSError:
+            return 0
+
+    def _off(self, r: int, i: int) -> int:
+        s, w = divmod(int(r), self.seg)
+        return ((s * len(self.channels) + i) * self.seg + w) * self.cb
+
+    def reserve(self, m: int, memory: str) -> np.ndarray:
+        """``m`` free rows (ascending), growing the file's room by whole segments when there are too few. The disk
+        must have the growth (beyond what the file holds) and :func:`disk_margin_bytes` free, else
+        :class:`MemoryError` names ``memory`` (why the computer's memory did not take them) and the disk's figures,
+        with nothing changed (also when the drive cannot be asked any more)."""
+        if len(self.free) < m:
+            cap = self.cap + -(-(m - len(self.free)) // self.seg) * self.seg
+            margin = int(disk_margin_bytes())
+            try:
+                size = self._size()
+            except OSError as e:
+                raise MemoryError(f"{memory}; and the file of the bricks on disk cannot be reached ({e})") from e
+            need = max(0, cap * len(self.channels) * self.cb - size) + margin
+            free = self.last_free = disk_free_bytes(self.folder)
+            if free is not None and free < need:
+                raise MemoryError(f"{memory}; and {free / 2 ** 30:.1f} GB is free on the disk of {self.folder}, "
+                                  f"{need / 2 ** 30:.1f} GB needed to move them to a file there (of it "
+                                  f"{margin / 2 ** 30:.1f} GB kept free for the system)")
+            self.free = np.concatenate([self.free, np.arange(self.cap, cap, dtype=np.int64)])
+            k = np.zeros((cap, 3), dtype=np.int32)
+            k[: self.cap] = self.keys
+            self.keys, self.cap = k, cap
+        rows = self.free[:m].copy()
+        self.free = self.free[m:]
+        self.live += len(rows)
+        return rows
+
+    def release(self, rows: np.ndarray) -> None:
+        """Free ``rows`` (they came back, or a move did not use them) for the next moves. The file keeps its size until
+        it is removed (no disk work here: what was written once is used again, never zero-filled again)."""
+        self.free = np.sort(np.concatenate([self.free, np.asarray(rows, dtype=np.int64)]))
+        self.live -= len(rows)
+
+    def write(self, rows: np.ndarray, c: str, a: np.ndarray) -> None:
+        """Channel ``c`` of ``rows`` (distinct) from ``a`` (len(rows), NVOX) of 4-byte words, run by run."""
+        rows = np.asarray(rows, dtype=np.int64)
+        o = np.argsort(rows, kind="stable")
+        rows = rows[o]
+        v = np.ascontiguousarray(np.asarray(a)[o]).view(np.uint8).reshape(len(rows), self.cb)
+        f, i = self._state["f"], self.ci[c]
+        for s, e in _row_runs(rows, self.seg):
+            f.seek(self._off(rows[s], i))
+            mv = memoryview(v[s:e]).cast("B")
+            while len(mv):
+                n = f.write(mv)
+                if not n:
+                    raise OSError(f"nothing could be written to {self.path}")
+                mv = mv[n:]
+
+    def read(self, rows: np.ndarray, c: str, dt: Any) -> np.ndarray:
+        """Channel ``c`` of ``rows`` (any order), ``(len(rows), NVOX)`` of ``dt``, read run by run."""
+        rows = np.asarray(rows, dtype=np.int64)
+        o = np.argsort(rows, kind="stable")
+        rs = rows[o]
+        tmp = np.empty((len(rows), NVOX), dtype=dt)
+        v = tmp.view(np.uint8).reshape(len(rows), self.cb)
+        f, i = self._state["f"], self.ci[c]
+        for s, e in _row_runs(rs, self.seg):
+            f.seek(self._off(rs[s], i))
+            mv = memoryview(v[s:e]).cast("B")
+            while len(mv):
+                n = f.readinto(mv)
+                if not n:
+                    raise OSError(f"the file of the bricks on disk ended early ({self.path})")
+                mv = mv[n:]
+        if np.array_equal(o, np.arange(len(o))):
+            return tmp
+        out = np.empty_like(tmp)
+        out[o] = tmp
+        return out
+
+    def close(self) -> None:
+        """Close and remove the file (now, not at the finalizer)."""
+        self._fin()
+
+
 class ConfidenceTsdf:
     """The sparse confidence TSDF; see the module docstring.
 
@@ -1177,6 +1474,11 @@ class ConfidenceTsdf:
         A voxel whose centre pixel carves it may read a thin feature in its footprint (module docstring, "The
         footprint read"); ``None`` (the default): ``FOOTPRINT`` (off: the centre pixel alone, as before). True: on (to
         measure it; no setting shows it).
+    spill_dir:
+        A folder for the bricks waiting off the card when the computer's memory cannot take more (module docstring,
+        "Bricks on disk"): they go to a file there and come back from it exactly as they went. ``None`` (the default,
+        and the live scan's): no file, a move without memory is refused as before. Also settable as the attribute
+        before the scan. The file is made only when needed and removed with the model.
     """
 
     def __init__(self, K: np.ndarray, image_size: tuple[int, int], voxel_mm: float = 1.0, trunc_mm: float = 4.0,
@@ -1187,7 +1489,9 @@ class ConfidenceTsdf:
                  opposite_shares: tuple[float, float] = (OPPOSITE_FROM, OPPOSITE_FULL),
                  sigma_guard_mm: float | None = None, sigma_guard_px: float | None = None,
                  sigma_guard_angle: bool = True, block_search: bool | None = None,
-                 footprint: bool | None = None, resident_bricks: int | None = None) -> None:
+                 footprint: bool | None = None, resident_bricks: int | None = None,
+                 spill_dir: str | os.PathLike | None = None) -> None:
+        self.spill_dir = None if spill_dir is None else str(spill_dir)
         self.block_search = bool(BLOCK_SEARCH if block_search is None else block_search)
         self.footprint = bool(FOOTPRINT if footprint is None else footprint)
         self.voxel_mm, self.trunc_mm = float(voxel_mm), float(trunc_mm)
@@ -1373,7 +1677,11 @@ class ConfidenceTsdf:
         self._alloc(self._initial)
 
     def _clear_host(self) -> None:
-        """Forget the bricks in the computer's memory and let their table go."""
+        """Forget the bricks in the computer's memory and on disk, and let their table and file go."""
+        disk = getattr(self, "_disk", None)
+        self._disk: _BrickFile | None = None
+        if disk is not None:
+            disk.close()
         self._htab: dict[str, np.ndarray] = {}
         self._hkeys = np.zeros((0, 3), dtype=np.int32)
         self._hcap = 0
@@ -1450,10 +1758,13 @@ class ConfidenceTsdf:
         slots = self._lookup(enc)
         new = np.flatnonzero(slots < 0)
         n_back = 0
+        pre = None
         if len(new) and len(self._h_enc):  # those waiting in memory come first: they get their room before new ones
             back = self._host_rows(enc[new])[0] >= 0
             n_back = int(back.sum())
             new = np.concatenate([new[back], new[~back]])
+            # those of them on disk are read now, before anything changes: a read that fails leaves the model as it was
+            pre = self._disk_prefetch(enc[new[:n_back]])
         if len(new):
             need = self.n_bricks + len(new)
             if need > self.capacity and self.capacity < self.resident_max and not self._grow_failed:
@@ -1512,7 +1823,7 @@ class ConfidenceTsdf:
             self._slot_sorted = np.insert(ss, at, fresh[order])
             nb = min(n_back, len(new))
             if nb:  # back from the computer's memory, as they were (the fresh slots hold zeros: a new brick's start)
-                self._write_slots(fresh[:nb], self._host_take(ne[:nb]))
+                self._write_slots(fresh[:nb], self._host_take(ne[:nb]) if pre is None else self._host_take(ne[:nb], pre))
                 self._n_back += nb
         keep = slots >= 0
         if self.resident_max < self.max_bricks:  # the coldest go first when the pool is at its share (_spill)
@@ -1574,10 +1885,11 @@ class ConfidenceTsdf:
             self._hfree = np.concatenate([self._hfree, np.arange(old, cap, dtype=np.int64)])
             self._hcap = cap
             return
-        live = len(self._h_row)
+        mem = self._h_row < DISK_ROW0  # the rows of the file on disk stay as they are
+        rows = np.sort(self._h_row[mem])  # packed in their old order
+        live = len(rows)
         if cap < live:
             raise ValueError(f"the table cannot hold {live} rows in {cap}")
-        rows = np.sort(self._h_row)  # packed in their old order
         tab = {}
         for c in dt:
             a = np.empty((cap, NVOX), dtype=dt[c])
@@ -1588,42 +1900,172 @@ class ConfidenceTsdf:
         k = np.zeros((cap, 3), dtype=np.int32)
         k[:live] = self._hkeys[rows]
         self._htab, self._hkeys = tab, k
-        self._h_row = new_row[self._h_row]
+        hr = self._h_row.copy()
+        hr[mem] = new_row[hr[mem]]
+        self._h_row = hr
         self._hfree = np.arange(live, cap, dtype=np.int64)
         self._hcap = cap
+
+    def _mem_live(self) -> int:
+        """The rows of the table in the computer's memory in use (not those of the file on disk)."""
+        if self._disk is None:
+            return len(self._h_row)
+        return int(np.count_nonzero(self._h_row < DISK_ROW0))
 
     def _host_reserve(self, m: int) -> np.ndarray:
         """``m`` free rows of the table (ascending), growing it when there are too few. The growth is checked
         against the computer's free memory first (:func:`ohs.hostmem.available_bytes`): it must leave
         ``HOST_MARGIN_BYTES``, one more move and the grid of one part of the meshing (``MESH_MAX_PART_BRICKS``: the
         mesh is made in parts above ``MESH_WHOLE_MAX_BRICKS``) free, or :class:`MemoryError` is raised with nothing
-        changed. The table grows by half of itself, but by at most ``HOST_GROW_ROWS`` rows beyond the move."""
+        changed. The table grows by half of itself, but by at most ``HOST_GROW_ROWS`` rows beyond the move. With a
+        ``spill_dir`` the rows the memory cannot take are rows of the file on disk instead (:meth:`_disk_reserve`)."""
         if len(self._hfree) < m:
-            live = len(self._h_row)
+            live = self._mem_live()
             cap = max(self._hcap, live + m + min(int(np.ceil(0.5 * (live + m))), int(HOST_GROW_ROWS)))
             free = available_bytes()
+            short: MemoryError | None = None
             if free is not None:
-                total = self.n_bricks + live
+                total = self.n_bricks + len(self._h_row)
                 need = ((cap - self._hcap) * self._row_bytes() + HOST_MARGIN_BYTES + m * self._row_bytes()
                         + min(total, int(MESH_MAX_PART_BRICKS)) * (12 + 20 * NVOX))
                 if free < need:
-                    raise MemoryError(f"{free / 2 ** 30:.1f} GB free, {need / 2 ** 30:.1f} GB needed to move "
-                                      f"{m} bricks to the computer's memory")
-            self._host_resize(cap)
+                    short = MemoryError(f"{free / 2 ** 30:.1f} GB free, {need / 2 ** 30:.1f} GB needed to move "
+                                        f"{m} bricks to the computer's memory")
+                    if self.spill_dir is None:
+                        raise short
+            if short is None:
+                try:
+                    self._host_resize(cap)
+                except MemoryError as e:
+                    if self.spill_dir is None:
+                        raise
+                    short = e
+            if short is not None:
+                return self._disk_reserve(m, short, free)
         rows = self._hfree[:m].copy()
         self._hfree = self._hfree[m:]
         return rows
 
-    def _host_take(self, enc: np.ndarray) -> dict[str, np.ndarray]:
-        """The channels ``{c: (len(enc), NVOX)}`` of bricks ``enc`` (all waiting in memory), which leave it: their rows
-        are freed and they leave the index by the positions found (a table less than half full is rebuilt smaller)."""
+    def _disk_reserve(self, m: int, short: MemoryError, free: int | None) -> np.ndarray:
+        """``m`` rows when the computer's memory cannot take them all (``short`` says why): its free rows first, the
+        rest rows of the file in ``spill_dir`` (made at the first such move). :class:`MemoryError` with nothing
+        changed when the disk has no room either (or the file cannot be made), naming both."""
+        k = min(m, len(self._hfree))
+        made = self._disk is None
+        if made:
+            try:
+                self._disk = _BrickFile(self.spill_dir, (*self._channels, "luv"))
+            except OSError as e:
+                raise MemoryError(f"{short}; and the file for the bricks on disk could not be made in "
+                                  f"{self.spill_dir} ({e})") from e
+        disk = self._disk
+        try:
+            drows = disk.reserve(m - k, str(short))
+        except MemoryError:
+            if made:  # the file holds nothing: it does not stay
+                self._disk = None
+                disk.close()
+            raise
+        rows = np.concatenate([self._hfree[:k], drows + DISK_ROW0])
+        self._hfree = self._hfree[k:]
+        if made:
+            dfree = disk.last_free
+            log.warning("confidence TSDF: the computer's memory has no room for more waiting bricks (%s free); they "
+                        "now wait in a file on disk (%s free there) and come back from it exactly as they went "
+                        "(nothing is left out)", "not known" if free is None else f"{free / 2 ** 30:.1f} GB",
+                        "not known" if dfree is None else f"{dfree / 2 ** 30:.1f} GB")
+        return rows
+
+    def _give_back(self, rows: np.ndarray) -> None:
+        """Free table ``rows`` (in memory, and of the file on disk from ``DISK_ROW0`` on)."""
+        rows = np.asarray(rows, dtype=np.int64)
+        if self._disk is None:
+            self._hfree = np.sort(np.concatenate([self._hfree, rows]))
+            return
+        d = rows >= DISK_ROW0
+        self._hfree = np.sort(np.concatenate([self._hfree, rows[~d]]))
+        if d.any():
+            self._disk.release(rows[d] - DISK_ROW0)
+
+    def _row_keys(self, rows: np.ndarray) -> np.ndarray:
+        """The keys (len(rows), 3) int32 of table ``rows`` (in memory, and of the file on disk)."""
+        if self._disk is None:
+            return self._hkeys[rows]
+        d = rows >= DISK_ROW0
+        k = np.empty((len(rows), 3), dtype=np.int32)
+        k[~d] = self._hkeys[rows[~d]]
+        k[d] = self._disk.keys[rows[d] - DISK_ROW0]
+        return k
+
+    def _set_row_keys(self, rows: np.ndarray, keys: np.ndarray) -> None:
+        if self._disk is None:
+            self._hkeys[rows] = keys
+            return
+        d = rows >= DISK_ROW0
+        self._hkeys[rows[~d]] = keys[~d]
+        self._disk.keys[rows[d] - DISK_ROW0] = keys[d]
+
+    def _rows_channel(self, rows: np.ndarray, c: str, out: np.ndarray | None = None) -> np.ndarray:
+        """Channel ``c`` (len(rows), NVOX) of table ``rows`` (any order): from memory, and the file's read run by run
+        (the caller keeps ``rows`` to a piece). ``out``: filled in place."""
+        dt = np.uint32 if c == "luv" else np.float32
+        if not len(rows):
+            return np.empty((0, NVOX), dtype=dt) if out is None else out
+        if self._disk is None or int(rows.max()) < DISK_ROW0:  # all in memory: as always
+            return self._htab[c][rows] if out is None else np.take(self._htab[c], rows, axis=0, out=out)
+        a = np.empty((len(rows), NVOX), dtype=dt) if out is None else out
+        d = rows >= DISK_ROW0
+        if not d.all():
+            a[~d] = self._htab[c][rows[~d]]
+        a[d] = self._disk.read(rows[d] - DISK_ROW0, c, dt)
+        return a
+
+    def _disk_prefetch(self, enc: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
+        """Those of the waiting bricks ``enc`` that are on disk, read now: ``(their encoded keys, sorted, {c: (n,
+        NVOX)})`` for :meth:`_host_take`, or None when none is on disk. Nothing changes here, so a read that fails
+        (an error, or the file ending early) is raised with the model as it was."""
+        if self._disk is None or not len(enc):
+            return None
+        _, row = self._host_rows(enc)
+        d = row >= DISK_ROW0
+        if not d.any():
+            return None
+        e, r = enc[d], row[d]
+        o = np.argsort(e, kind="stable")
+        e, r = e[o], r[o] - DISK_ROW0
+        return e, {c: self._disk.read(r, c, np.uint32 if c == "luv" else np.float32) for c in (*self._channels, "luv")}
+
+    def _host_take(self, enc: np.ndarray, pre: tuple | None = None) -> dict[str, np.ndarray]:
+        """The channels ``{c: (len(enc), NVOX)}`` of bricks ``enc`` (all waiting in memory or on disk), which leave it:
+        their rows are freed and they leave the index by the positions found (a table less than half full is rebuilt
+        smaller). ``pre``: those on disk as :meth:`_disk_prefetch` read them (else they are read here, first)."""
         at, row = self._host_rows(enc)
-        out = {c: self._htab[c][row] for c in (*self._channels, "luv")}
+        d = None if pre is None else row >= DISK_ROW0
+        if d is None or not d.any():
+            out = {c: self._rows_channel(row, c) for c in (*self._channels, "luv")}
+        else:
+            pe, pch = pre
+            k = np.searchsorted(pe, enc[d])
+            if not np.array_equal(pe[np.minimum(k, len(pe) - 1)], enc[d]):  # fewer may be taken: the room ran out
+                raise RuntimeError("the bricks taken back from the file on disk are not the ones read for them before")
+            same = bool(d.all()) and len(k) == len(pe) and np.array_equal(k, np.arange(len(k)))
+            out = {}
+            for c in (*self._channels, "luv"):
+                src = pch.pop(c)  # each channel read ahead is let go once placed: never held twice
+                if same:
+                    out[c] = src  # as read, in the order asked: used as it is
+                    continue
+                a = np.empty((len(row), NVOX), dtype=np.uint32 if c == "luv" else np.float32)
+                if not d.all():
+                    a[~d] = self._htab[c][row[~d]]
+                a[d] = src[k]
+                del src
+                out[c] = a
         keep = np.ones(len(self._h_enc), dtype=bool)
         keep[at] = False
         self._h_enc, self._h_row = self._h_enc[keep], self._h_row[keep]
-        self._hfree = np.sort(np.concatenate([self._hfree, row]))
-        live = len(self._h_row)
+        self._give_back(row)
+        live = self._mem_live()
         if live < self._hcap // 2:
             try:
                 self._host_resize(int(np.ceil(1.5 * live)))
@@ -1636,7 +2078,8 @@ class ConfidenceTsdf:
         the computer's memory, none of ``protect`` (encoded: the frame's own), and close the gaps with the last slots'
         bricks, so that the pool keeps its bricks in slots ``0 .. n_bricks``; the freed slots are zeroed as a new
         pool's. Exact: the bricks' bytes are copied as they are, and :meth:`_host_take` gives them back. The rows are
-        had first (:meth:`_host_reserve`): without them :class:`MemoryError` is raised with nothing changed."""
+        had first (:meth:`_host_reserve`): without them :class:`MemoryError` is raised with nothing changed; a write to
+        the file on disk that fails is such a move too (:class:`MemoryError` saying why, nothing changed)."""
         n = self.n_bricks
         enc_r = _encode(self._keys[:n])
         cand = np.flatnonzero(~np.isin(enc_r, protect))
@@ -1648,10 +2091,15 @@ class ConfidenceTsdf:
         try:
             self._wait()  # the last frame's fusion is done before its bricks are read
             self._copy_out(out, rows)
+        except OSError as e:
+            self._give_back(rows)  # the rows were not used
+            if self._disk is None or int(rows.max()) < DISK_ROW0:
+                raise
+            raise MemoryError(f"the bricks could not be written to the file on disk ({e})") from e
         except BaseException:
-            self._hfree = np.sort(np.concatenate([self._hfree, rows]))  # the rows were not used
+            self._give_back(rows)  # the rows were not used
             raise
-        self._hkeys[rows] = self._keys[out]
+        self._set_row_keys(rows, self._keys[out])
         he = np.concatenate([self._h_enc, enc_r[out]])
         hr = np.concatenate([self._h_row, rows])
         o = np.argsort(he, kind="stable")
@@ -1676,6 +2124,9 @@ class ConfidenceTsdf:
         self._n_spills += 1
         log.info("confidence TSDF: %d bricks moved to the computer's memory (%d there now; the card holds %d)",
                  m, len(self._h_enc), top)
+        if self._disk is not None and int(rows.max()) >= DISK_ROW0:
+            log.info("confidence TSDF: %d of them went to the file on disk (%d there now, %.1f GB)",
+                     int(np.count_nonzero(rows >= DISK_ROW0)), self._disk.live, self._disk.nbytes / 2 ** 30)
 
     def _stage_buffers(self) -> tuple[Any, Any, Any]:
         """The graphics card's buffers of a move: ``(stage, slot list a, slot list b)``, the stage one channel of
@@ -1708,10 +2159,18 @@ class ConfidenceTsdf:
 
     def _copy_out(self, slots: np.ndarray, rows: np.ndarray) -> None:
         """Copy the bricks at pool ``slots`` into table ``rows``. On the graphics card in pieces of
-        ``MOVE_PIECE_BRICKS``: the piece's slot list up, then per channel one gather into the stage and one read."""
+        ``MOVE_PIECE_BRICKS``: the piece's slot list up, then per channel one gather into the stage and one read. Rows
+        of the file on disk (``DISK_ROW0`` on) are written there, a channel of a piece at a time."""
+        disk = self._disk is not None and len(rows) and int(rows.max()) >= DISK_ROW0
         if self.dev is None:
-            for c in (*self._channels, "luv"):
-                self._htab[c][rows] = self._bufs[c].reshape(-1, NVOX)[slots]
+            if not disk:
+                for c in (*self._channels, "luv"):
+                    self._htab[c][rows] = self._bufs[c].reshape(-1, NVOX)[slots]
+                return
+            for p0 in range(0, len(slots), MOVE_PIECE_BRICKS):
+                ps, pr = slots[p0:p0 + MOVE_PIECE_BRICKS], rows[p0:p0 + MOVE_PIECE_BRICKS]
+                for c in (*self._channels, "luv"):
+                    self._put_rows(pr, c, self._bufs[c].reshape(-1, NVOX)[ps])
             return
         stage, sa, _ = self._stage_buffers()
         q = self.queue
@@ -1725,7 +2184,18 @@ class ConfidenceTsdf:
                 for o, sz, _ in _chunks(len(ps) * NVOX * 4):
                     launches.note("mesh_model.spill", self.cl.enqueue_copy(
                         q, tmp.reshape(-1)[o // 4:(o + sz) // 4], stage, src_offset=o, is_blocking=True), sz // 4)
-                self._htab[c][pr] = tmp
+                if disk:
+                    self._put_rows(pr, c, tmp)
+                else:
+                    self._htab[c][pr] = tmp
+
+    def _put_rows(self, rows: np.ndarray, c: str, a: np.ndarray) -> None:
+        """Channel ``c`` of table ``rows`` from ``a``: in memory, and written to the file on disk from ``DISK_ROW0`` on."""
+        d = rows >= DISK_ROW0
+        if not d.all():
+            self._htab[c][rows[~d]] = a[~d]
+        if d.any():
+            self._disk.write(rows[d] - DISK_ROW0, c, a[d])
 
     def _write_slots(self, slots: np.ndarray, ch: dict[str, np.ndarray]) -> None:
         """Put the bricks ``ch`` (:meth:`_host_take`) at pool ``slots``: consecutive (fresh slots), so one copy a
@@ -1794,17 +2264,21 @@ class ConfidenceTsdf:
         ``card_bricks`` / ``card_mb`` / ``card_max_bricks`` / ``card_max_mb`` (the pool on the graphics card, or in the
         computer's memory on the CPU, and its limit: half the card's memory, as before), ``on_host`` /
         ``host_mb`` (the bricks waiting in the computer's memory and what their table holds), ``spills`` (moves there)
-        and ``brought_back`` (bricks that came back). ``bricks`` = ``card_bricks`` + ``on_host``. A brick is 8 voxels
-        on a side."""
+        and ``brought_back`` (bricks that came back). ``bricks`` = ``card_bricks`` + ``on_host``. Of ``on_host``,
+        ``on_disk`` wait in the file on disk (module docstring, "Bricks on disk"; 0 without one), whose size is
+        ``disk_mb`` (not in ``mb``). A brick is 8 voxels on a side."""
         per_brick_mb = NVOX * 4 * (len(self._channels) + 1) / 2 ** 20
         on_host = int(len(self._h_enc))
         host_mb = self.host_bytes_held() / 2 ** 20
+        disk = self._disk
+        on_disk = 0 if disk is None else int(disk.live)
+        disk_mb = 0.0 if disk is None else disk.nbytes / 2 ** 20
         return {"full": self.pool_full, "bricks": int(self.n_bricks) + on_host, "mb": round(self.memory_mb + host_mb, 1),
                 "max_bricks": int(self.max_bricks), "max_mb": round(self.max_bricks * per_brick_mb, 1),
                 "card_bricks": int(self.n_bricks), "card_mb": round(self.memory_mb, 1),
                 "card_max_bricks": int(self.resident_max), "card_max_mb": round(self.resident_max * per_brick_mb, 1),
                 "on_host": on_host, "host_mb": round(host_mb, 1), "spills": int(self._n_spills),
-                "brought_back": int(self._n_back),
+                "brought_back": int(self._n_back), "on_disk": on_disk, "disk_mb": round(disk_mb, 1),
                 "bricks_refused": int(len(self._refused_enc)), "requests_refused": int(self._n_refused_requests),
                 "calls_refused": int(self._n_refused_calls), "first_refused_call": self._first_refused_call,
                 "voxel_mm": float(self.voxel_mm), "no_memory": bool(self._grow_failed or self._host_full)}
@@ -2467,7 +2941,8 @@ class ConfidenceTsdf:
     # ------------------------------------------------------------------ results
     def download(self) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """``(keys (M,3) int32, {channel: (M, 8, 8, 8)})`` of the allocated bricks, indexed ``[z, y, x]``: those in the
-        pool, then those waiting in the computer's memory (X4r-14)."""
+        pool, then those waiting in the computer's memory (X4r-14) and on disk. The whole model at once, the file's
+        bricks too: for small models (the fine walls' own), never the main model of a long scan."""
         n = self.n_bricks
         self._wait()  # the last frame's fusion
         self.self_check()  # a driver reset part way must not become a mesh
@@ -2476,12 +2951,17 @@ class ConfidenceTsdf:
         # with bricks in the computer's memory: each channel made once at its full size and filled in place (one
         # channel of the pool's part at a time on the side), so that the model is never held twice
         rows = self._host_live_rows()
-        keys = np.concatenate([self._keys[:n], self._hkeys[rows]])
+        keys = np.concatenate([self._keys[:n], self._row_keys(rows)])
         ch = {}
+        step = max(1, int(MESH_PIECE_BRICKS))
         for c in (*self._channels, "luv"):
             a = np.empty((n + len(rows), NVOX), dtype=np.uint32 if c == "luv" else np.float32)
             a[:n] = self._download(0, n, (c,))[c].reshape(n, NVOX)
-            np.take(self._htab[c], rows, axis=0, out=a[n:])
+            if self._disk is None:
+                np.take(self._htab[c], rows, axis=0, out=a[n:])
+            else:  # the file's in pieces
+                for r0 in range(0, len(rows), step):
+                    self._rows_channel(rows[r0:r0 + step], c, out=a[n + r0:n + r0 + step])
             ch[c] = a.reshape(-1, BRICK, BRICK, BRICK)
         return keys, ch
 
@@ -2521,7 +3001,7 @@ class ConfidenceTsdf:
         rows = self._host_live_rows()
         if n == 0 and not len(rows):
             return None
-        keys = np.concatenate([self._keys[:n], self._hkeys[rows]])
+        keys = np.concatenate([self._keys[:n], self._row_keys(rows)])
         if sel is not None:
             keys = keys[sel]
         need_b = len(keys) * MESH_BYTES_PER_BRICK // 2
@@ -2554,13 +3034,13 @@ class ConfidenceTsdf:
             for r0 in range(0, len(rows), step):
                 r = rows[r0:r0 + step]
                 if sel is None:
-                    yield slice(n + r0, n + r0 + len(r)), {c: self._htab[c][r].reshape(-1, BRICK, BRICK, BRICK)
+                    yield slice(n + r0, n + r0 + len(r)), {c: self._rows_channel(r, c).reshape(-1, BRICK, BRICK, BRICK)
                                                            for c in need}
                     continue
                 p0, p1 = (int(p) for p in np.searchsorted(sel, (n + r0, n + r0 + len(r))))
                 if p1 > p0:
                     rr = rows[sel[p0:p1] - n]
-                    yield slice(p0, p1), {c: self._htab[c][rr].reshape(-1, BRICK, BRICK, BRICK) for c in need}
+                    yield slice(p0, p1), {c: self._rows_channel(rr, c).reshape(-1, BRICK, BRICK, BRICK) for c in need}
 
         for at, ch in pieces():
             sig = voxel_sigma(ch["wsum"], ch["m2"], ch["nobs"], ch["nlook"], ch["mxc"], ch["hnear"], ch["snh2"],
@@ -2756,7 +3236,7 @@ class ConfidenceTsdf:
         of the points in its own box, the rest None."""
         n = self.n_bricks
         rows = self._host_live_rows()
-        keys = np.concatenate([self._keys[:n], self._hkeys[rows]]).astype(np.int64)
+        keys = np.concatenate([self._keys[:n], self._row_keys(rows)]).astype(np.int64)
         boxes = _mesh_boxes(keys, budget)
         log.debug("confidence TSDF: meshing %d blocks in %d parts of at most %d", len(keys), len(boxes),
                  max(len(b[2]) for b in boxes))
