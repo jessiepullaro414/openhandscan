@@ -232,6 +232,9 @@ class ProcessConfig:
     # with it, each laser sheet is checked against the scan's own stereo depth beside its line and replaced when that
     # shows it clearly wrong (ohs.calib.sheetfit)
     sheet_check: bool = True
+    # after a long loss Make mesh's tracking searches for its place (ohs.track.markerless, "A search after a long loss";
+    # ProcessParams.relock_search); off: as before
+    relock_search: bool = False
 
 
 @dataclass
@@ -851,6 +854,10 @@ _KEY_DOCS = {
         "calibration. The correction is small, is used only when it clearly fits better on parts of the\n"
         "scan it was not worked out from, and never changes the stored calibration. It takes 20 to 60\n"
         "seconds; not at Preview quality. false: the stored calibration is always used as it is."
+    ),
+    "process.relock_search": (
+        "true: when the camera has been lost for a while, Make mesh searches for where it is and carries on from\n"
+        "there; false: as before (the default)."
     ),
     "process.sheet_check": (
         "With the check above, each laser's sheet of light is also checked against the scan's own depth\n"

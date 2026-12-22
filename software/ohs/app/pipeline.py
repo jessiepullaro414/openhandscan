@@ -399,6 +399,9 @@ RELOCK_PROBATION_S = 1.0
 # about 740 MB); a chain proves itself in about 31 frames at Standard and 61 at 60 a second, unless its tracking is cut
 # by breaks or short runs: at the bound it is left out (said), and the run goes on held from its next frame
 RELOCK_PROBATION_MAX_FRAMES = 90
+# PipelineParams.relock_search: the tracking model's search after a long loss runs on every this many lost frames
+# with depth (FusionParams.relock_search_every; a third of a second at Make mesh's 30 frames a second)
+RELOCK_SEARCH_EVERY = 10
 # ... and the most an "agrees" may miss (the judge's mismatch_mm from the held run's last poses) to vouch for the held
 # run before it (a join): the judge's own limit, 15 mm, is too loose at mesh accuracy (the wrong runs of 161108 were
 # 2-6 mm off; the good re-locks of the real scans missed by 0.5-1.7 mm). Above it the held run is left out and the
@@ -761,10 +764,17 @@ class PipelineParams:
     # docstring, "A re-lock on probation"). None: on in Make mesh (process_recording, a tracked markerless scan), off
     # in every other pipeline (live); True: on; False: off, exactly as before.
     relock_probation: bool | None = None
+    # markerless: after a long loss the tracking model searches for the place every RELOCK_SEARCH_EVERY lost frames
+    # with depth (ohs.track.markerless, "A search after a long loss"; FusionParams.relock_search_every, unless set
+    # there). None and False: off, exactly as before (Make mesh too, unless ``[process] relock_search``:
+    # ProcessParams.relock_search); True: on.
+    relock_search: bool | None = None
 
     def __post_init__(self) -> None:
         if self.relock_probation is not None and not isinstance(self.relock_probation, bool):
             raise ValueError(f"relock_probation must be True, False or None, got {self.relock_probation!r}")
+        if self.relock_search is not None and not isinstance(self.relock_search, bool):
+            raise ValueError(f"relock_search must be True, False or None, got {self.relock_search!r}")
         if self.near_depth not in ("auto", "on", "off"):
             raise ValueError(f"near_depth must be 'auto', 'on' or 'off', got {self.near_depth!r}")
         if self.mode not in MODES:
@@ -976,6 +986,9 @@ class FramePipeline:
             fusion, voxel_mm=float(tv),
             gpu_trunc_mult=TRACK_GPU_TRUNC_MULT if fusion.gpu_trunc_mult is None else fusion.gpu_trunc_mult,
             gpu_back_voxels=TRACK_GPU_BACK_VOXELS if fusion.gpu_back_voxels is None else fusion.gpu_back_voxels)
+        if p.relock_search and self.track_fusion_params.relock_search_every is None:
+            # the search after a long loss (PipelineParams.relock_search): the tracking model only
+            self.track_fusion_params = replace(self.track_fusion_params, relock_search_every=RELOCK_SEARCH_EVERY)
         # the tracking filter works at the model's ray-cast resolution (module docstring)
         w, h = self.image_size
         rs = float(fusion.raycast_scale)

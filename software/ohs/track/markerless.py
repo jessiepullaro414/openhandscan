@@ -328,6 +328,60 @@ settings off nothing of it runs.
 counts ``n_near``, ``n_empty``, ``n_band``; and ``kept``, ``equals``, ``rivals``, ``counts`` (the kept one's, also
 ``info["empty_counts"]``, as on every registered frame while the measure runs). What does not change: every frame with the settings off.
 
+**A search after a long loss** (``FusionParams.relock_search_every``; 2026-12-22; off by default, Make mesh with ``[process] relock_search`` switches it
+on: ``ohs.app.pipeline``, ``PipelineParams.relock_search``). A lost frame is registered from the last good pose turned
+by the gyro, with no translation (and, with the settings above, from that pose moved by a fraction of a second of the
+last velocity). ICP reaches about 20 mm from its start (the coarsest correspondences 15 mm, 22.5 mm on the extra level;
+the translation prior 20 mm), so once the hand has moved on by more while nothing could be registered (the owner's 489 s
+engine scan: 11 s too close, then lost for the 284 s left, though the part was back in view) every later frame fails
+(``few_inliers``, then ``model_not_visible`` once the gyro has turned the view off the model) and no failure is logged.
+With the setting, once ``relock_search_every`` frames are lost and then at most once in that many lost frames
+(:meth:`MarkerlessTracker._search_allowed`; also when the model is not visible from the prediction), the offsets of the
+prediction's position within the search's reach (20 mm plus :data:`RELOCK_SEARCH_SPEED` times the time lost, at most the
+jump gate, ``max_jump_mm`` times the widening) are scored: the share of the frame's coarsest points that fall next to
+the model's surface (the ray casts at up to :data:`RELOCK_SEARCH_VIEWS` of the last good poses, made once a loss), on a
+24 mm grid (:data:`RELOCK_SEARCH_ROUNDS`). Its peaks over the whole reach (each :data:`RELOCK_SEARCH_SEED_APART_MM` from
+a better one; equal scores nearest the prediction first) are refined on a 6 mm grid, and the best
+:data:`RELOCK_SEARCH_TRIES` distinct ones are registered as a relocalisation's starts are, with the gyro's rotation: cast
+with the model's own border, gated from their own start and from the prediction (the jump gate as without the search),
+each measured for the share of its points in space the model saw empty. The frame's own re-lock, when it found one, is
+one of the results. The place is the clear result (share at most ``relock_empty_max``, else
+:data:`RELOCK_SEARCH_EMPTY_MAX`, the live bar) with the highest fitness, if it fits at least
+:data:`RELOCK_SEARCH_FIT_SHARE` of the median fitness of the last tracked frames; it is refused ("relock_unsure") when
+another result passed clear at a different pose with a fitness within :data:`RELOCK_SEARCH_RIVAL_FITNESS` (a true place
+that reaches past what the model has seen fits less well than a copy in seen space) and stays there when registered once
+more from where it ended, among the starts and among the place turned both ways about each camera axis (through the middle of the frame's points) by what the gyro can have drifted
+over the loss (:meth:`MarkerlessTracker._search_turn_deg`: three sigmas of ``gyro_sigma_deg`` per frame as a random
+walk, :data:`RELOCK_TURN_BIAS_DPS` of bias, :data:`RELOCK_TURN_SCALE` of the angle turned, 4 to 10 deg), and
+"relock_contradicts" when nothing that passed is clear. A place with no rival is not taken yet: the next frames register
+it again (moved by the gyro's turn since) together with every other place the search registered, every place this loss
+remembers and the frame's own re-lock (:meth:`MarkerlessTracker._search_recheck`), and it is taken when
+:data:`RELOCK_SEARCH_CONFIRM` frames in a row found it within :data:`RELOCK_SEARCH_SAME_MM` of where it was carried, clear
+and with no rival; a rival or a miss drops it (the frames in between are refused, "relock_unsure"). On a repeating shape
+(a row of identical boxes, a ring of bosses with the gyro off by one pitch: ``tests/test_track_relock_lookalike.py``) a
+copy fits as well as the true place, and only the rival test refuses it: so every clear place any search or re-check of
+the loss found is remembered for the rest of the loss as the world move from the place it was found beside, and back
+(:meth:`MarkerlessTracker._remember`, at most :data:`RELOCK_SEARCH_MEMORY`; on a repeating shape that move is the
+shape's own, whichever copy the scanner is over and however the hand moved), and every later search and re-check
+registers the place moved by each of them as a rival (offset "remembered"). A loss in which two places once fitted alike
+stays unsure for them until one stops fitting (fails a gate, lies in seen-empty space or fits worse by the margin). A
+search whose best score is under :data:`RELOCK_SEARCH_SCORE_MIN` (no part of the model within reach) registers nothing
+(``why`` "low score"); after :data:`RELOCK_SEARCH_QUIET_AFTER_S` of loss such a search is followed by the next one
+:data:`RELOCK_SEARCH_QUIET_S` later instead of ``relock_search_every`` frames, until a search scores again. From ``relock_search_every`` lost frames on (with depth or not: the hand moves on
+all the same), a re-lock the frame's own starts found is never taken by itself: it is one of the results of a search or
+a re-check, else the frame is refused ("relock_unsure", ``why`` "between searches"). The IMU judge, the weak-view gate
+and, in Make mesh, the re-lock's probation then apply as to any re-lock. On the simulated blind stretch
+(``tests/test_track_relock_search.py``) the tracker without it took a re-lock 130 to 245 mm off at fitness 0.25 to 0.34
+from its own start and then tracked the copy of the surface it had fused there to the end, or stayed lost to the end
+beside it. Without the model's look-up the search is off (one log line). ``info["relock_search"]``: ``reach_mm``,
+``offsets`` scored, ``score`` (the best), ``turn_deg``, ``tried`` (each start's ``offset_mm`` ("own start", "turned",
+"remembered", "candidate", "rival" or the offset), ``score``, ``reason``, ``fitness``, ``n_inliers``, ``moved_mm``, ``empty_frac``), ``candidate`` /
+``recheck`` / ``confirmed``, ``kept`` (its index) or ``why`` none was taken, ``ms``; ``info["candidate"]`` is "search"
+for a frame it placed. :attr:`MarkerlessTracker.search_counts` counts what it did over the scan. A found place, a
+refusal, and the first and every 30th search that registered nothing are logged. Frames between the loss and the
+re-lock stay lost and unfused, as before; a scan whose losses are all shorter than ``relock_search_every`` frames runs
+exactly as without it.
+
 **A view too weak to hold the position** (``FusionParams.weak_strength``, ``weak_jump_mm``; ENGINE_PLAN X4q piece 2;
 off by default, :data:`LIVE_WEAK_VIEW` holds the settings). On the GPU live replay of scan 10 every step that slid off
 Make mesh's path by more than 5 mm (9 of them, ordinary frames and one re-lock) held its weakest translation at
@@ -484,6 +538,47 @@ RELOCK_MIN_OFFSET_MM = 5.0
 # ... and two results are "different poses" when their translations lie more than relock_agree_mm apart or their
 # rotations more than this (deg; the gyro holds the rotation of a relocalisation to a fraction of a degree)
 RELOCK_AGREE_DEG = 3.0
+# FusionParams.relock_search_every (module docstring, "A search after a long loss"): the free-space bar of a searched
+# re-lock when relock_empty_max is not set (the live scan's bar, LIVE_RELOCK) ...
+RELOCK_SEARCH_EMPTY_MAX = 0.03
+# ... the search's reach: 20 mm and this speed (mm/s) times the time lost, at most the jump gate (max_jump_mm x widen)
+RELOCK_SEARCH_SPEED = 150.0
+# ... the two rounds that score the offsets of the start: (grid spacing, cell, offsets kept); a frame point scores
+# when its cell or a neighbouring one holds model surface (so the cell is about the reach of a score)
+RELOCK_SEARCH_ROUNDS = ((24.0, 12.0, 8), (6.0, 4.0, 1))
+RELOCK_SEARCH_POINTS = 400  # frame points scored (the coarsest ICP level, evenly thinned)
+RELOCK_SEARCH_TRIES = 6  # distinct starts (more than relock_agree_mm apart) registered with ICP, best scores first
+RELOCK_SEARCH_SEED_APART_MM = 36.0  # the first round's seeds: peaks of the score this far apart over the whole reach
+RELOCK_SEARCH_SEED_FLOOR = 0.5  # ... each scoring at least this share of the best offset's score
+RELOCK_SEARCH_CONFIRM = 3  # a place is taken after this many frames in a row found it with no rival (search, re-checks)
+# a re-check's registration within this of where the candidate was carried (by the gyro's turn and its own last step):
+# the same place. What is left to move is the change of the hand's motion over one frame: at the search's speed bound
+# (RELOCK_SEARCH_SPEED, 150 mm/s) a hand moves 10 mm per frame at 15 frames a second (Make mesh's slowest, every 2nd
+# frame of 30), so stopping dead or starting from rest is 10 mm; twice that, and under half the 50 mm pitch guarded
+RELOCK_SEARCH_SAME_MM = 20.0
+RELOCK_SEARCH_FIT_SHARE = 0.5  # a place fits at least this share of the median fitness of the last tracked frames ...
+RELOCK_SEARCH_FIT_FRAMES = 30  # ... (this many)
+# a clear place this near the best one's fitness is a rival (two places fit alike): wider than relock_unsure_fitness,
+# since on a repeating shape the true place may reach past what the model has seen and fit less well than a copy that
+# lies in seen space (a row of boxes, 80 mm pitch: the true place 0.66, a copy two pitches off 0.80)
+RELOCK_SEARCH_RIVAL_FITNESS = 0.15
+RELOCK_SEARCH_MEMORY = 20  # places of this loss remembered (as world moves from the place they were found beside)
+# registrations run only when the best scored offset reaches this (_search_seeds): true places scored 0.89 to 0.93
+# (640x400 and 1280x800), views that come back turned 70 to 90 deg 0.59 to 0.76 (review, third pass), frames that saw
+# none of the model (a wall turned 45 deg to the part) 0.31 to 0.33; 0.14 under the lowest turned view, 0.12 over the
+# highest empty frame
+RELOCK_SEARCH_SCORE_MIN = 0.45
+RELOCK_SEARCH_QUIET_AFTER_S = 5.0  # once a loss is this long, a search whose best score fell short ...
+RELOCK_SEARCH_QUIET_S = 1.0  # ... is followed by the next one only this many seconds later (not relock_search_every)
+RELOCK_SEARCH_RIVALS = 6  # at most this many other places the search registered are registered again by the re-checks
+# what the gyro's rotation can have drifted over a loss (the search's turned starts; _search_turn_deg): three sigmas of
+# the tracker's own drift model, a residual bias, a scale error of the angle turned while lost, within these bounds
+RELOCK_TURN_BIAS_DPS = 0.05  # deg/s: a MEMS gyro's bias left after the at-rest calibration (temperature drift)
+RELOCK_TURN_SCALE = 0.01  # of the angle turned while lost: a MEMS gyro's scale error (1 %)
+RELOCK_TURN_MIN_DEG = 4.0  # the smallest turn tried: ICP's own reach in rotation under the gyro's prior is far less
+RELOCK_TURN_MAX_DEG = 10.0  # the largest: beyond it a turned copy is out of what this local search covers
+RELOCK_SEARCH_VIEWS = 6  # model surface for the scores: the ray casts at up to this many of the last good poses ...
+RELOCK_SEARCH_VIEW_APART_MM = 30.0  # ... at least this far apart (the last good pose first)
 # MarkerlessTracker._empty_frac (module docstring, "How empty_frac is measured"): a point within this (mm, camera z) of
 # the model's surface agrees with it; nearer is "front", looked up in the model ...
 EMPTY_TOL_MM = 2.0
@@ -693,6 +788,14 @@ class FusionParams:
     relock_agree_mm: float = 10.0
     relock_equal_empty: float = 0.02
     relock_unsure_fitness: float = 0.05
+    # A search for the place after a long loss (module docstring, "A search after a long loss"; 2026-12-22): once this
+    # many frames are lost, and then at most once in this many lost frames, the space the jump gate allows is searched
+    # and the starts found are registered, judged by the same gates, the free-space test (relock_empty_max, else
+    # RELOCK_SEARCH_EMPTY_MAX) and the "two places fit alike" refusal, also against turned starts; a place is taken
+    # only after RELOCK_SEARCH_CONFIRM frames in a row found it with no rival. From this many lost frames on a re-lock
+    # from the frame's own start is never taken by itself. None: off (the tracker as before; the live scan); Make mesh
+    # switches it on (ohs.app.pipeline, PipelineParams.relock_search).
+    relock_search_every: int | None = None
     # A view too weak to hold the position (module docstring; ENGINE_PLAN X4q, piece 2): a registered frame, tracked or
     # re-locked, whose translation strength (info["trans_strength"]) is under weak_strength and whose move from the
     # prediction within the translations it holds that weakly (eigenvalue under weak_strength of the largest) exceeds
@@ -767,6 +870,9 @@ class FusionParams:
         v = self.relock_rule_max_lost
         if v is not None and (isinstance(v, bool) or int(v) != v or int(v) < 0):
             raise ValueError(f"relock_rule_max_lost must be a whole number >= 0 (or None), got {v!r}")
+        v = self.relock_search_every
+        if v is not None and (isinstance(v, bool) or int(v) != v or int(v) < 1):
+            raise ValueError(f"relock_search_every must be a whole number >= 1 (or None), got {v!r}")
         if (self.weak_strength is not None and not 0 < self.weak_strength <= 1) or not self.weak_jump_mm > 0:
             raise ValueError("weak_strength must be in (0, 1] (or None) and weak_jump_mm > 0, got "
                              f"{self.weak_strength!r}, {self.weak_jump_mm!r}")
@@ -1170,6 +1276,17 @@ class MarkerlessTracker:
         self._weak_off_logged = False  # the weak-view gate's "off on this model" line was logged (weak_models)
         self._sample_failed = False  # the model's look-up raised once: no free-space measure until the next reset
         self._rule_off_logged = False  # the free-space rule's "off: no look-up on this model" line was logged
+        self._search_off_logged = False  # the search's "off: no look-up" line was logged (relock_search_every)
+        self._search_cache: tuple | None = None  # the search's model surface for the current loss (_search_surface)
+        self._search_cells_kept: dict = {}  # ... and its cells (_search_cells)
+        self._search_at: int | None = None  # the lost count at this loss's last full search (_search_allowed)
+        self._candidate: dict | None = None  # a place a search found, re-checked on the next frames (_search_recheck)
+        self._loss_turn_deg = 0.0  # the angle the gyro turned since the last good frame (_search_turn_deg)
+        self._fit_hist: list[float] = []  # the fitness of the last tracked frames (_search_fit_floor)
+        self._alts: list[np.ndarray] = []  # this loss's places, as world moves from the place found beside (_remember)
+        self._search_quiet_t: float | None = None  # time of the last search whose best score fell short (_search_allowed)
+        #: what the search did over the scan (searches, re-checks, places found, refusals; FramePipeline's report)
+        self.search_counts = {"searches": 0, "rechecks": 0, "found": 0, "unsure": 0, "contradicts": 0, "between": 0}
         self._R_acc = np.eye(3)  # gyro rotation accumulated since the last good frame
         # intervals since the last good frame that came without a gyro rotation, and their seconds: with any, _R_acc
         # misses a part of the rotation and is not a prior (ENGINE_PLAN R2-4)
@@ -1924,6 +2041,8 @@ class MarkerlessTracker:
         if R_prior is not None:
             R_prior = np.asarray(R_prior, dtype=np.float64).reshape(3, 3)
             self._R_acc = self._R_acc @ R_prior
+            if self.params.relock_search_every:  # the search's turn range (_search_turn_deg)
+                self._loss_turn_deg += rotation_angle_deg(R_prior)
         else:
             self._uncovered += 1
             if t is not None and self._t_call is not None:
@@ -2021,12 +2140,23 @@ class MarkerlessTracker:
             info["sparse_model"] = view.sparse
             info["raycast_border_mm"] = view.border_mm
             info["model_frames"] = self._model_frames()
+        searched = None  # a search after a long loss found the place (FusionParams.relock_search_every)
         if view is None or view.n_valid < p.min_model_px:
-            info["n_model_px"] = 0 if view is None else view.n_valid
-            info.update(stats)
-            return self._lost_or_reseed("model_not_visible", t, info, t0, timings, depth, have_prior)
+            ts = time.perf_counter()
+            searched = self._relock_search(src, T_pred, widen, rot_sigma, t, info) if lost else None
+            if "relock_search" in info:
+                timings["relock_search"] = 1e3 * (time.perf_counter() - ts)
+            if searched is None or searched[3] is not None:
+                info["n_model_px"] = 0 if view is None else view.n_valid
+                info.update(stats)
+                why = "model_not_visible" if searched is None else searched[3]
+                return self._lost_or_reseed(why, t, info, t0, timings, depth, have_prior)
+            view, recheck = searched[2], None
         tc = time.perf_counter()
         res = None
+        if searched is not None:  # the model was not visible from the prediction: the search placed the frame
+            res, T_est, reason = searched[0], searched[1], None
+            name = info["candidate"] = "search"
         if recheck is not None:
             # the memory's re-check: the frame registered against the full border first; when that passes every gate
             # it is the frame's pose and the memory ends (module docstring, "A sparse first model", the memory)
@@ -2102,7 +2232,8 @@ class MarkerlessTracker:
                 log.info("markerless: the free-space relocalisation rule is off: the %s tracking model has no look-up "
                          "%s", self.model_backend, "(it failed)" if self._sample_failed else "on this device")
                 self._rule_off_logged = True
-        if lost and ((rule and aside is None) or (p.relock_empty_max is None and p.relock_velocity_starts)):
+        if searched is None and lost and ((rule and aside is None)
+                                          or (p.relock_empty_max is None and p.relock_velocity_starts)):
             # a relocalisation: registered from more starts and compared, refused when it puts surfaces where the model
             # has seen empty space or when two places fit alike (module docstring, "A relocalisation it can stand
             # behind")
@@ -2126,6 +2257,21 @@ class MarkerlessTracker:
             info["empty_counts"] = {}
             info["empty_frac"] = self._empty_frac(src_res[-1][0], view, res.T_delta, info["empty_counts"])
             timings["empty_frac"] = 1e3 * (time.perf_counter() - te)
+        if (lost and searched is None and p.relock_search_every
+                and (reason is not None or lost >= int(p.relock_search_every))):
+            # lost for long: a frame the starts above did not register is searched for in the space the jump gate allows
+            # (every relock_search_every lost frames with depth), and a re-lock they found is compared with what that
+            # search finds (module docstring, "A search after a long loss"; FusionParams.relock_search_every)
+            ts = time.perf_counter()
+            first = None if reason is not None else (res, T_est, view, src_res)
+            searched = self._relock_search(src, T_pred, widen, rot_sigma, t, info, first=first)
+            if "relock_search" in info:
+                timings["relock_search"] = 1e3 * (time.perf_counter() - ts)
+            if searched is not None:
+                if searched[0] is not res:  # the search's own result (not the frame's re-lock)
+                    src_res = src
+                    name = info["candidate"] = "search"
+                res, T_est, view, reason = searched
         if reason is None and lost == 0 and p.slip_check_mm is not None and res.trans_axis is not None:
             # a step that slid along the weakly held direction: registered again from other starts (module docstring,
             # "A frame that slides into another fit"; FusionParams.slip_check_mm)
@@ -2514,6 +2660,499 @@ class MarkerlessTracker:
                      r.fitness)
         return r, T, v, why, out
 
+    # ------------------------------------------------------------------ a search after a long loss (relock_search_every)
+    def _search_allowed(self, lost: int, t: float | None = None) -> bool:
+        """A full search may run on this frame (``lost`` frames lost before it, at time ``t``): the loss has lasted
+        ``FusionParams.relock_search_every`` frames, none ran in the last ``relock_search_every`` lost frames, and,
+        when the last one scored too little to register anything after :data:`RELOCK_SEARCH_QUIET_AFTER_S` of loss,
+        :data:`RELOCK_SEARCH_QUIET_S` has passed since it."""
+        every = self.params.relock_search_every
+        if not (bool(every) and lost >= int(every) and (self._search_at is None or lost - self._search_at >= int(every))):
+            return False
+        q = self._search_quiet_t
+        return q is None or t is None or float(t) - q >= RELOCK_SEARCH_QUIET_S - 1e-9
+
+    def _search_turn_deg(self, lost: int, lost_s: float | None) -> float:
+        """How far the gyro's rotation can have drifted over this loss (deg): three sigmas of the tracker's own drift
+        model (``gyro_sigma_deg`` per frame, a random walk), a residual bias of :data:`RELOCK_TURN_BIAS_DPS` over the
+        seconds lost, and a scale error of :data:`RELOCK_TURN_SCALE` of the angle turned while lost; at least
+        :data:`RELOCK_TURN_MIN_DEG`, at most :data:`RELOCK_TURN_MAX_DEG`."""
+        d = (3.0 * float(self.params.gyro_sigma_deg) * np.sqrt(lost + 1.0)
+             + RELOCK_TURN_BIAS_DPS * (lost_s or 0.0) + RELOCK_TURN_SCALE * self._loss_turn_deg)
+        return float(min(RELOCK_TURN_MAX_DEG, max(RELOCK_TURN_MIN_DEG, d)))
+
+    def _search_fit_floor(self) -> float:
+        """The least fitness a place the search finds may have: :data:`RELOCK_SEARCH_FIT_SHARE` of the median fitness
+        of the last :data:`RELOCK_SEARCH_FIT_FRAMES` tracked frames (0 before any). On the simulated blind stretch the
+        true places fitted 0.58 to 0.64 where the tracked frames' median was 0.75 to 0.78 (0.75 to 0.82 of it: the
+        floor at 0.5 leaves 0.2 to 0.3 of the median under them); the places the rival test now refuses fitted 0.39 to
+        0.42 (0.6 of the median was the floor while a lone search could still take one)."""
+        return RELOCK_SEARCH_FIT_SHARE * float(np.median(self._fit_hist)) if self._fit_hist else 0.0
+
+    def _search_surface(self) -> np.ndarray | None:
+        """World points (mm) of the model's surface the search scores against, made once per loss: the ray casts at up
+        to :data:`RELOCK_SEARCH_VIEWS` of the last good poses (the last one first, then back along the trajectory, each
+        at least :data:`RELOCK_SEARCH_VIEW_APART_MM` from those taken). A cast with ``border_mm=0.0`` keeps every pixel
+        the model shows (no border rule)."""
+        key = (len(self.trajectory) - self._n_lost, self._n_integrated)
+        if self._search_cache is not None and self._search_cache[0] == key:
+            return self._search_cache[1]
+        poses = [self._T_last]
+        for tt, T, ok in reversed(self.trajectory):
+            if len(poses) >= RELOCK_SEARCH_VIEWS:
+                break
+            if ok and min(float(np.linalg.norm(T[:3, 3] - q[:3, 3])) for q in poses) >= RELOCK_SEARCH_VIEW_APART_MM:
+                poses.append(T)
+        pts = []
+        for T in poses:
+            v = self._raycast(T, border_mm=0.0)
+            if v is None or v.n_valid == 0:
+                continue
+            V = v.V[v.valid]
+            pts.append(V @ v.T_wc[:3, :3].T + v.T_wc[:3, 3])
+        X = np.concatenate(pts) if pts else None
+        self._search_cache = (key, X)
+        self._search_cells_kept = {}  # its cells, made when first scored (_search_cells)
+        return X
+
+    @staticmethod
+    def _grid_keys(g: np.ndarray) -> np.ndarray:
+        g = g + (1 << 20)
+        return (g[..., 0] << 42) | (g[..., 1] << 21) | g[..., 2]
+
+    @classmethod
+    def _cell_keys(cls, X: np.ndarray, cell: float) -> np.ndarray:
+        return cls._grid_keys(np.floor(X / cell).astype(np.int64))
+
+    def _search_cells(self, X: np.ndarray, cell: float) -> np.ndarray:
+        """The sorted keys of the cells of ``cell`` mm that hold some of ``X`` or neighbour one (kept per surface)."""
+        got = self._search_cells_kept.get(cell)
+        if got is not None:
+            return got
+        k = np.unique(self._cell_keys(X, cell))
+        m = (1 << 21) - 1
+        g = np.stack([(k >> 42) & m, (k >> 21) & m, k & m], -1) - (1 << 20)
+        d = np.array([[i, j, kk] for i in (-1, 0, 1) for j in (-1, 0, 1) for kk in (-1, 0, 1)], dtype=np.int64)
+        occ = np.unique(self._grid_keys((g[None, :, :] + d[:, None, :]).reshape(-1, 3)))
+        self._search_cells_kept[cell] = occ
+        return occ
+
+    def _search_scores(self, X: np.ndarray, P_w: np.ndarray, offsets: np.ndarray, cell: float) -> np.ndarray:
+        """For each offset (M,3 mm, world), the share of the frame's points ``P_w`` (world, at the prediction) moved by
+        it whose cell of ``cell`` mm, or a neighbouring one, holds some of the model's surface ``X``."""
+        occ = self._search_cells(X, cell)
+        out = np.empty(len(offsets))
+        for a in range(0, len(offsets), 256):
+            keys = self._cell_keys(P_w[None, :, :] + offsets[a:a + 256, None, :], cell)
+            i = np.minimum(np.searchsorted(occ, keys), len(occ) - 1)
+            out[a:a + 256] = (occ[i] == keys).mean(axis=1)
+        return out
+
+    @staticmethod
+    def _best_first(scores: np.ndarray, offsets: np.ndarray) -> np.ndarray:
+        """The order of ``offsets`` by score, best first; equal scores nearest the prediction (the smallest offset)
+        first, then by the offset itself (a fixed order)."""
+        o = np.round(offsets, 6)
+        return np.lexsort((o[:, 2], o[:, 1], o[:, 0], np.linalg.norm(offsets, axis=1), -scores))
+
+    def _search_seeds(self, X: np.ndarray, P_w: np.ndarray,
+                      reach: float) -> tuple[list[tuple[float, np.ndarray]], int, float]:
+        """The search's starts (offsets of the prediction's position, world mm) and how many offsets were scored: the
+        offsets on a grid within ``reach`` scored (:data:`RELOCK_SEARCH_ROUNDS`, first round), their peaks taken over the
+        whole reach (each at least :data:`RELOCK_SEARCH_SEED_APART_MM` from a better one, scoring at least
+        :data:`RELOCK_SEARCH_SEED_FLOOR` of the best), each refined on the finer grid round it, and of those the best
+        :data:`RELOCK_SEARCH_TRIES` more than ``relock_agree_mm`` apart; and the best first-round score. No starts when
+        that is under :data:`RELOCK_SEARCH_SCORE_MIN` (no part of the model within reach)."""
+        p = self.params
+        g, cell, keep = RELOCK_SEARCH_ROUNDS[0]
+        n = int(np.floor(reach / g))
+        ax = g * np.arange(-n, n + 1, dtype=np.float64)
+        O = np.stack(np.meshgrid(ax, ax, ax, indexing="ij"), -1).reshape(-1, 3)
+        O = O[np.linalg.norm(O, axis=1) <= reach + 1e-9]
+        s = self._search_scores(X, P_w, O, cell)
+        top = float(s.max()) if len(s) else 0.0
+        if top < RELOCK_SEARCH_SCORE_MIN:
+            return [], len(O), top
+        seeds: list[np.ndarray] = []
+        floor = RELOCK_SEARCH_SEED_FLOOR * float(s.max()) if len(s) else 0.0
+        for i in self._best_first(s, O):
+            if len(seeds) >= keep or s[i] < floor or s[i] <= 0:
+                break
+            if all(float(np.linalg.norm(O[i] - q)) >= RELOCK_SEARCH_SEED_APART_MM for q in seeds):
+                seeds.append(O[i])
+        cands: list[tuple[float, np.ndarray]] = []
+        for g2, cell2, keep2 in RELOCK_SEARCH_ROUNDS[1:]:
+            m = int(np.ceil(0.5 * g / g2))
+            ax2 = g2 * np.arange(-m, m + 1, dtype=np.float64)
+            D = np.stack(np.meshgrid(ax2, ax2, ax2, indexing="ij"), -1).reshape(-1, 3)
+            for o in seeds:
+                Q = o + D
+                Q = Q[np.linalg.norm(Q, axis=1) <= reach + 1e-9]
+                if not len(Q):
+                    continue
+                s2 = self._search_scores(X, P_w, Q, cell2)
+                cands += [(float(s2[i]), Q[i]) for i in self._best_first(s2, Q)[:keep2]]
+        cands.sort(key=lambda c: (-c[0], float(np.linalg.norm(c[1]))))
+        starts: list[tuple[float, np.ndarray]] = []
+        for sc, o in cands:
+            if len(starts) >= RELOCK_SEARCH_TRIES:
+                break
+            if all(float(np.linalg.norm(o - q)) > p.relock_agree_mm for _, q in starts):
+                starts.append((sc, o))
+        return starts, len(O), top
+
+    def _register_from(self, src: list[tuple[np.ndarray, np.ndarray]], T_s: np.ndarray, T_pred: np.ndarray,
+                       widen: float, rot_sigma: float, c: dict) -> tuple[dict, Any, Any, Any]:
+        """``src`` registered from the start ``T_s`` as a relocalisation is (cast with the model's own border, ICP with
+        the extra coarse level, gated from its own start and from the prediction), ``c`` filled with what it gave
+        (``reason``; ``fitness``, ``n_inliers``, ``moved_mm``; ``empty_frac`` when it passed). Returns ``(c, res,
+        T_est, view)`` (None, None, None when the model is not visible from the start)."""
+        p = self.params
+        v = self._raycast(T_s)
+        if v is None or v.n_valid < p.min_model_px:
+            c["reason"] = "model_not_visible"
+            return c, None, None, None
+        r = self._icp(src, v, widen, rot_sigma, extra_coarse=True)
+        T = v.T_wc @ r.T_delta
+        c["reason"] = self._gate(r, T_s, T, widen) or self._gate(r, T_pred, T, widen)
+        if np.all(np.isfinite(T)):
+            c.update(fitness=round(float(r.fitness), 4), n_inliers=int(r.n_inliers),
+                     moved_mm=round(float(np.linalg.norm(T[:3, 3] - T_s[:3, 3])), 2))
+        if c["reason"] is None:
+            c["empty_frac"] = self._empty_frac(src[-1][0], v, r.T_delta)
+            if v.maps is not None:  # a GPU view lives in the staging buffer, which the next cast overwrites
+                v.maps = v.maps.copy()
+        return c, r, T, v
+
+    @staticmethod
+    def _turned(T: np.ndarray, pivot: np.ndarray, axis: np.ndarray, deg: float) -> np.ndarray:
+        """The pose ``T`` turned by ``deg`` about ``axis`` (world, unit) through the world point ``pivot``."""
+        R = so3_exp(np.radians(deg) * axis)
+        out = np.array(T, dtype=np.float64, copy=True)
+        out[:3, :3] = R @ T[:3, :3]
+        out[:3, 3] = R @ (T[:3, 3] - pivot) + pivot
+        return out
+
+    def _search_out(self, info: dict) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        info["relock_search"] = out
+        return out
+
+    def _relock_search(self, src: list[tuple[np.ndarray, np.ndarray]], T_pred: np.ndarray, widen: float,
+                       rot_sigma: float, t: float | None, info: dict,
+                       first: tuple | None = None) -> tuple[_IcpOutput, np.ndarray, _ModelView, str | None] | None:
+        """A search after a long loss (module docstring). ``first``: the re-lock the frame's own starts found (``(res,
+        T_est, view, points)``, the points that registered it); None: the frame's own starts failed. A place is taken
+        only after :data:`RELOCK_SEARCH_CONFIRM` frames in a row found it with no rival: the frame of a full search
+        (:meth:`_search_full`, at most one in ``relock_search_every`` lost frames) and the re-checks of the frames after
+        it (:meth:`_search_recheck`). After ``relock_search_every`` lost frames a re-lock from the frame's own start is
+        never taken by itself: it is one of the results of a search or a re-check, else the frame is refused
+        ("relock_unsure"). Returns ``(res, T_est, view, None)`` of the place taken, ``(.., reason)`` when the frame is
+        refused ("relock_unsure", "relock_contradicts"), or None: nothing decided (the frame as without the search).
+        What was done is ``info["relock_search"]``. Off (None) without the model's look-up: the free-space test is part
+        of the proof."""
+        p = self.params
+        every = int(p.relock_search_every or 0)
+        lost = int(info.get("lost_frames") or 0)
+        if not every:
+            return None
+        cand = self._candidate
+        if cand is not None and lost - cand["lost"] != 1:  # the re-checks run on frames in a row
+            self._candidate = cand = None
+        if cand is None and not self._search_allowed(lost, t):
+            if first is not None and lost >= every:
+                out = self._search_out(info)
+                out["why"] = "between searches"
+                self.search_counts["between"] += 1
+                return first[0], first[1], first[2], "relock_unsure"
+            return None
+        if first is not None and first[2].maps is not None:  # a GPU view: the search's casts overwrite its buffer
+            first[2].maps = first[2].maps.copy()
+        out = self._search_out(info)
+        if not self._can_sample():
+            out["why"] = "no look-up"
+            self._candidate = None
+            if not self._search_off_logged:
+                log.info("markerless: the search after a long loss is off: the %s tracking model has no look-up",
+                         self.model_backend)
+                self._search_off_logged = True
+            return None
+        if cand is not None:
+            return self._search_recheck(src, T_pred, widen, rot_sigma, t, info, out, first, cand)
+        return self._search_full(src, T_pred, widen, rot_sigma, t, info, out, first)
+
+    def _search_own(self, first: tuple) -> tuple[dict, Any, Any, Any]:
+        """The frame's own re-lock as one of the results (``offset_mm`` "own start")."""
+        r0, T0, v0, src0 = first
+        c0: dict[str, Any] = {"offset_mm": "own start", "reason": None, "fitness": round(float(r0.fitness), 4),
+                              "n_inliers": int(r0.n_inliers),
+                              "empty_frac": self._empty_frac(src0[-1][0], v0, r0.T_delta)}
+        return c0, r0, T0, v0
+
+    def _search_margin(self) -> float:
+        """How much less a clear place may fit than the best one and still be its rival."""
+        return max(float(self.params.relock_unsure_fitness), RELOCK_SEARCH_RIVAL_FITNESS)
+
+    def _search_clear(self, x: tuple) -> bool:
+        lim = RELOCK_SEARCH_EMPTY_MAX if self.params.relock_empty_max is None else float(self.params.relock_empty_max)
+        return x[0].get("empty_frac") is not None and x[0]["empty_frac"] <= lim
+
+    def _search_rivals(self, best: tuple, passed: list[tuple], src: list[tuple[np.ndarray, np.ndarray]],
+                       T_pred: np.ndarray, widen: float, rot_sigma: float, turn_sigma: float) -> list[tuple]:
+        """The results that passed clear at a different place from ``best`` with a fitness within
+        :meth:`_search_margin` of it (or above it), each a place of its own: registered once more from where it ended
+        (with the prior it was registered with: ``turn_sigma`` for a turned start) it passes again, still clear, still
+        at a different place from ``best`` and still within the margin (a registration that stopped on its way back to
+        ``best``, as a turned start can on a part with one weakly held turn, is no rival). A place in space the model
+        saw empty is no rival (it is no place). The first rival ends the test (one refuses)."""
+        margin = self._search_margin()
+        for x in passed:
+            if x is best or not self._search_clear(x) or not self._relock_apart(x[2], best[2]) \
+                    or best[1].fitness - x[1].fitness > margin:
+                continue
+            if x[0].get("offset_mm") == "own start":  # the frame's own re-lock: registered as today, taken as it is
+                return [x]
+            c2: dict[str, Any] = {}
+            sig = turn_sigma if x[0].get("turned") else rot_sigma
+            c2, r2, T2, v2 = self._register_from(src, x[2], T_pred, widen, sig, c2)
+            x[0]["again"] = {k: c2.get(k) for k in ("reason", "fitness", "moved_mm")}
+            if (c2["reason"] is None and self._search_clear((c2,)) and self._relock_apart(T2, best[2])
+                    and best[1].fitness - r2.fitness <= margin):
+                return [x]
+        return []
+
+    def _remember(self, T_ref: np.ndarray, places: list[tuple]) -> None:
+        """Keep, for the rest of this loss, every clear place of ``places`` at a different pose from ``T_ref`` (the
+        place it was found beside) as the world move from ``T_ref`` to it, and the move back: on a repeating shape
+        that move is the shape's own (one pitch along, one pitch turned), the same whichever copy the scanner is over
+        and however the hand moved since. At most :data:`RELOCK_SEARCH_MEMORY`, the newest kept."""
+        for x in places:
+            if x[2] is None or not self._search_clear(x) or not self._relock_apart(x[2], T_ref):
+                continue
+            G = x[2] @ invert_se3(T_ref)
+            for H in (G, invert_se3(G)):
+                if all(self._relock_apart(H @ T_ref, A @ T_ref) for A in self._alts):
+                    self._alts.append(H)
+        del self._alts[:-RELOCK_SEARCH_MEMORY]
+
+    def _register_alts(self, src: list[tuple[np.ndarray, np.ndarray]], T: np.ndarray, have: list[tuple],
+                       T_pred: np.ndarray, widen: float, rot_sigma: float, turn_sigma: float) -> list[tuple]:
+        """The remembered places (:meth:`_remember`) moved as the place ``T`` is, each registered (``offset_mm``
+        "remembered"), but for those a result in ``have`` already lies at."""
+        got = []
+        for G in self._alts:
+            T_s = G @ T
+            if any(not self._relock_apart(T_s, x[2]) for x in have if x[2] is not None):
+                continue
+            turned = rotation_angle_deg(G[:3, :3]) > RELOCK_AGREE_DEG
+            c: dict[str, Any] = {"offset_mm": "remembered", **({"turned": True} if turned else {})}
+            got.append(self._register_from(src, T_s, T_pred, widen, turn_sigma if turned else rot_sigma, c))
+        return got
+
+    def _search_full(self, src: list[tuple[np.ndarray, np.ndarray]], T_pred: np.ndarray, widen: float,
+                     rot_sigma: float, t: float | None, info: dict, out: dict,
+                     first: tuple | None) -> tuple[_IcpOutput, np.ndarray, _ModelView, str | None] | None:
+        """A full search (:meth:`_relock_search`): the offsets of the prediction's position within the reach scored
+        against the model's surface, the starts taken from the peaks over the whole reach (:meth:`_search_seeds`) and
+        registered; with ``first``, one of the results. A result that passes is clear when its share of points in space
+        the model saw empty is at most ``relock_empty_max`` (else :data:`RELOCK_SEARCH_EMPTY_MAX`). The clear one with
+        the highest fitness is the place unless another result passed at a different place with a fitness within
+        ``relock_unsure_fitness``, among the starts and among the place turned both ways about each of the camera's
+        axes by what the gyro can have drifted (:meth:`_search_turn_deg`; through the middle of the frame's points). A
+        place with no rival becomes the candidate the next frames re-check (:meth:`_search_recheck`)."""
+        p = self.params
+        lost = int(info.get("lost_frames") or 0)
+        self._search_at = lost
+        self.search_counts["searches"] += 1
+        te = time.perf_counter()
+        lost_s = None if (t is None or self._t_last is None) else max(0.0, float(t) - float(self._t_last))
+        reach = float(p.max_jump_mm * widen)
+        if lost_s is not None:
+            reach = min(reach, 20.0 + RELOCK_SEARCH_SPEED * lost_s)
+        out["reach_mm"] = round(reach, 1)
+        X = self._search_surface()
+        P = src[0][0]
+        if X is None or len(X) == 0 or len(P) == 0:
+            out["why"] = "nothing to score"
+            return None if first is None else (first[0], first[1], first[2], "relock_unsure")
+        P = P[np.linspace(0, len(P) - 1, min(len(P), RELOCK_SEARCH_POINTS)).astype(np.int64)]
+        P_w = P @ T_pred[:3, :3].T + T_pred[:3, 3]
+        starts, n_scored, top = self._search_seeds(X, P_w, reach)
+        out["offsets"] = n_scored
+        out["score"] = round(top, 3)
+        if top < RELOCK_SEARCH_SCORE_MIN:  # no part of the model within reach: nothing registered
+            out["ms"] = round(1e3 * (time.perf_counter() - te), 1)
+            out["why"] = "low score"
+            if t is not None and lost_s is not None and lost_s >= RELOCK_SEARCH_QUIET_AFTER_S:
+                self._search_quiet_t = float(t)  # the next search a second later (_search_allowed)
+            return None if first is None else (first[0], first[1], first[2], "relock_unsure")
+        self._search_quiet_t = None
+        tried = []
+        for sc, o in starts:
+            T_s = np.array(T_pred, dtype=np.float64, copy=True)
+            T_s[:3, 3] += o
+            c: dict[str, Any] = {"offset_mm": [round(float(x), 1) for x in o], "score": round(sc, 3)}
+            tried.append(self._register_from(src, T_s, T_pred, widen, rot_sigma, c))
+        if first is not None:  # the frame's own re-lock, one of the results (index 0)
+            tried.insert(0, self._search_own(first))
+        lim = RELOCK_SEARCH_EMPTY_MAX if p.relock_empty_max is None else float(p.relock_empty_max)
+        passed = [x for x in tried if x[0]["reason"] is None]
+        clear = [x for x in passed if x[0]["empty_frac"] is not None and x[0]["empty_frac"] <= lim]
+        if not clear:
+            out["tried"] = [c for c, _, _, _ in tried]
+            out["ms"] = round(1e3 * (time.perf_counter() - te), 1)
+            out["why"] = ("relock_contradicts" if passed else "no start registered")
+            if passed:
+                self.search_counts["contradicts"] += 1
+                log.info("markerless frame %d: the search after %d lost frames refused a place (relock_contradicts): "
+                         "%s of the points in space the model saw empty", self._frame, lost,
+                         ", ".join("?" if x[0]["empty_frac"] is None else f"{100 * x[0]['empty_frac']:.1f} %"
+                                   for x in passed))
+                x = min(passed, key=lambda y: 1.0 if y[0]["empty_frac"] is None else y[0]["empty_frac"])
+                return x[1], x[2], x[3], "relock_contradicts"
+            if self.search_counts["searches"] == 1 or self.search_counts["searches"] % 30 == 0:
+                log.info("markerless frame %d: lost %d frames: searched %d starts within %.0f mm, none registered",
+                         self._frame, lost, n_scored, reach)
+            return None
+        best = max(clear, key=lambda x: x[1].fitness)
+        if first is not None and tried[0] in clear and not self._relock_apart(tried[0][2], best[2]):
+            best = tried[0]  # the search agrees with the frame's own re-lock: that one
+        self._remember(best[2], clear)
+        floor = self._search_fit_floor()
+        out["fit_floor"] = round(floor, 3)
+        if best[1].fitness < floor:  # too weak a fit to stand behind: nothing taken, the loss goes on
+            out["tried"] = [c for c, _, _, _ in tried]
+            out["ms"] = round(1e3 * (time.perf_counter() - te), 1)
+            out["why"] = "weak fit"
+            c, r, T, v = best
+            return r, T, v, "relock_unsure"
+        turn = self._search_turn_deg(lost, lost_s)
+        out["turn_deg"] = round(turn, 2)
+        turn_sigma = max(float(rot_sigma), np.radians(turn))
+        # the places earlier searches and re-checks of this loss found, moved as the place is: registered again here
+        remembered = self._register_alts(src, best[2], passed, T_pred, widen, rot_sigma, turn_sigma)
+        tried += remembered
+        passed += [x for x in remembered if x[0]["reason"] is None]
+        self._remember(best[2], remembered)
+        rivals = self._search_rivals(best, passed, src, T_pred, widen, rot_sigma, turn_sigma)
+        turned = []
+        if not rivals:  # the place turned both ways about each camera axis by what the gyro can have drifted
+            c, r, T, v = best
+            pv = src[0][0]
+            pivot = (pv @ T[:3, :3].T + T[:3, 3]).mean(axis=0) if len(pv) else T[:3, 3]
+            for i in range(3):
+                for sgn in (1.0, -1.0):
+                    T_s = self._turned(T, pivot, T[:3, i], sgn * turn)
+                    ct: dict[str, Any] = {"offset_mm": "turned", "turned": True, "axis": "xyz"[i],
+                                          "deg": round(sgn * turn, 2)}
+                    turned.append(self._register_from(src, T_s, T_pred, widen, turn_sigma, ct))
+            rivals = self._search_rivals(best, [x for x in turned if x[0]["reason"] is None], src, T_pred, widen,
+                                         rot_sigma, turn_sigma)
+        tried += turned
+        out["tried"] = [c for c, _, _, _ in tried]
+        out["ms"] = round(1e3 * (time.perf_counter() - te), 1)
+        c, r, T, v = best
+        self._remember(T, turned)
+        if rivals:
+            out["why"] = "relock_unsure"
+            self.search_counts["unsure"] += 1
+            kinds = {x[0]["offset_mm"] for x in rivals if isinstance(x[0]["offset_mm"], str)}
+            log.info("markerless frame %d: the search after %d lost frames refused %d places that fit alike "
+                     "(relock_unsure)%s", self._frame, lost, 1 + len(rivals),
+                     "".join(f" ({k})" for k in sorted(kinds & {"turned", "remembered"})))
+            return r, T, v, "relock_unsure"
+        out["candidate"] = out["tried"].index(c)
+        # the other places that registered (clear or not) and every place this loss remembers, as world moves from
+        # the place: the re-checks register them all again
+        others = sorted((x for x in tried if x[0]["reason"] is None and x is not best
+                         and self._relock_apart(x[2], T)), key=lambda x: -x[1].fitness)[:RELOCK_SEARCH_RIVALS]
+        alts = list(self._alts)
+        for x in others:
+            G = x[2] @ invert_se3(T)
+            if all(self._relock_apart(G @ T, A @ T) for A in alts):
+                alts.append(G)
+        self._candidate = {"lost": lost, "n": 1, "T": T.copy(), "T_pred": np.array(T_pred, dtype=np.float64),
+                           "alts": alts, "turn_sigma": turn_sigma}
+        return self._search_decide(r, T, v, c, out, info, lost, T_pred, first)
+
+    def _search_decide(self, r: Any, T: np.ndarray, v: Any, c: dict, out: dict, info: dict, lost: int,
+                       T_pred: np.ndarray, first: tuple | None) -> tuple[_IcpOutput, np.ndarray, _ModelView, str | None]:
+        """The candidate found again with no rival on this frame: taken after :data:`RELOCK_SEARCH_CONFIRM` frames in a
+        row, else the frame refused while it is being confirmed ("relock_unsure")."""
+        cand = self._candidate
+        out["confirmed"] = cand["n"]
+        if cand["n"] < RELOCK_SEARCH_CONFIRM:
+            out["why"] = "confirming"
+            return r, T, v, "relock_unsure"
+        self._candidate = None
+        self.search_counts["found"] += 1
+        out["kept"] = out["tried"].index(c)
+        info["empty_frac"] = c["empty_frac"]
+        log.info("markerless frame %d: the search after %d lost frames found the place %.0f mm from the last good pose "
+                 "(fitness %.2f, %.1f %% in space the model saw empty; the same place on %d frames in a row, no rival)",
+                 self._frame, lost, float(np.linalg.norm(T[:3, 3] - T_pred[:3, 3])), r.fitness,
+                 100 * c["empty_frac"], cand["n"])
+        return r, T, v, None
+
+    def _search_recheck(self, src: list[tuple[np.ndarray, np.ndarray]], T_pred: np.ndarray, widen: float,
+                        rot_sigma: float, t: float | None, info: dict, out: dict,
+                        first: tuple | None, cand: dict) -> tuple[_IcpOutput, np.ndarray, _ModelView, str | None] | None:
+        """The frame after a search's candidate (or after a re-check that kept it): the candidate, moved by the gyro's
+        turn since its frame (and by its own step over the last frame once it has one), registered again, and so is every other place the search registered (moved with it);
+        with ``first``, the frame's own re-lock is one of the results. The candidate stays when it registers within
+        :data:`RELOCK_SEARCH_SAME_MM` of where it was carried, is clear, and has no rival on this frame; else it is
+        dropped (the frame refused when anything registered)."""
+        p = self.params
+        lost = int(info.get("lost_frames") or 0)
+        self.search_counts["rechecks"] += 1
+        te = time.perf_counter()
+        T_c = cand["T"] @ invert_se3(cand["T_pred"]) @ T_pred  # the gyro's turn since the candidate's frame ...
+        if cand.get("step") is not None:  # ... and the candidate's own step over the last frame
+            T_c[:3, 3] += cand["step"]
+        c0: dict[str, Any] = {"offset_mm": "candidate"}
+        place = self._register_from(src, T_c, T_pred, widen, rot_sigma, c0)
+        tried = [place]
+        for G in cand["alts"]:  # every other place, moved as the candidate is (a world move from it)
+            turned = rotation_angle_deg(G[:3, :3]) > RELOCK_AGREE_DEG
+            c: dict[str, Any] = {"offset_mm": "rival", **({"turned": True} if turned else {})}
+            tried.append(self._register_from(src, G @ T_c, T_pred, widen,
+                                             cand["turn_sigma"] if turned else rot_sigma, c))
+        if first is not None:
+            tried.append(self._search_own(first))
+        out["recheck"] = cand["n"] + 1
+        out["tried"] = [c for c, _, _, _ in tried]
+        out["ms"] = round(1e3 * (time.perf_counter() - te), 1)
+        lim = RELOCK_SEARCH_EMPTY_MAX if p.relock_empty_max is None else float(p.relock_empty_max)
+        c, r, T, v = place
+        same = (c["reason"] is None and c.get("moved_mm", np.inf) <= RELOCK_SEARCH_SAME_MM
+                and c["empty_frac"] is not None and c["empty_frac"] <= lim and r.fitness >= self._search_fit_floor())
+        passed = [x for x in tried if x[0]["reason"] is None]
+        if not same:
+            self._candidate = None
+            out["why"] = "candidate lost"
+            why = (c["reason"] or ("moved %.0f mm" % c["moved_mm"] if c.get("moved_mm", 0) > RELOCK_SEARCH_SAME_MM
+                                   else "in space the model saw empty" if not (c["empty_frac"] is not None
+                                                                              and c["empty_frac"] <= lim)
+                                   else "fitness %.2f" % r.fitness))
+            log.info("markerless frame %d: lost %d frames: the place the search found did not register again (%s)",
+                     self._frame, lost, why)
+            if passed:
+                x = max(passed, key=lambda y: y[1].fitness)
+                return x[1], x[2], x[3], "relock_unsure"
+            return None
+        self._remember(T, tried[1:])
+        rivals = self._search_rivals(place, passed, src, T_pred, widen, rot_sigma, cand["turn_sigma"])
+        if rivals:
+            self._candidate = None
+            self.search_counts["unsure"] += 1
+            out["why"] = "relock_unsure"
+            log.info("markerless frame %d: lost %d frames: the place the search found has a rival on this frame "
+                     "(relock_unsure)", self._frame, lost)
+            return r, T, v, "relock_unsure"
+        cand.update(lost=lost, n=cand["n"] + 1, T=T.copy(), T_pred=np.array(T_pred, dtype=np.float64),
+                    step=T[:3, 3] - cand["T"][:3, 3])
+        return self._search_decide(r, T, v, c, out, info, lost, T_pred, first)
+
     def _empty_frac(self, P: np.ndarray, view: _ModelView, T_delta: np.ndarray,
                     counts: dict | None = None) -> float | None:
         """The share of the frame's points ``P`` (its camera frame, mm; the finest ICP level) that the registration
@@ -2642,6 +3281,8 @@ class MarkerlessTracker:
         self._uncovered, self._uncovered_s = 0, 0.0
         self._n_lost = 0
         self._lost_usable = 0
+        self._search_at, self._candidate, self._loss_turn_deg = None, None, 0.0
+        self._alts, self._search_quiet_t = [], None
         self._sparse_mode = self._sparse_exit = False  # track() sets the memory again after a small-border frame
 
     def _sparse_mode_view(self, pending: Any, T_wc: np.ndarray, small: float,
@@ -2812,6 +3453,9 @@ class MarkerlessTracker:
         res.info["timings_ms"] = timings
         self._t_call = None if t is None else float(t)
         self.trajectory.append((float("nan") if t is None else float(t), res.T_wc.copy(), bool(res.ok)))
+        if self.params.relock_search_every and res.ok and res.info.get("fitness") is not None:  # _search_fit_floor
+            self._fit_hist.append(float(res.info["fitness"]))
+            del self._fit_hist[:-RELOCK_SEARCH_FIT_FRAMES]
         self.last_result = res
         return res
 

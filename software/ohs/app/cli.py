@@ -617,6 +617,10 @@ def _run_process(cfg: Any, rec: Path, out: Path, *, mode: str, calib: Any = None
         import dataclasses  # noqa: PLC0415
 
         params = dataclasses.replace(params, sheet_check=False)
+    if getattr(cfg.process, "relock_search", False):  # [process] relock_search (off by default: ProcessParams' own)
+        import dataclasses  # noqa: PLC0415
+
+        params = dataclasses.replace(params, relock_search=True)
     vox = "auto" if v is None else f"{float(v):g} mm"
     eff, rate = effective_frame_step(RecordingReader(rec).times(), params.frame_step, max_rate)
     frames = _frames_text(eff, rate, max_rate)

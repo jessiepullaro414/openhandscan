@@ -2679,7 +2679,8 @@ class ProcessManager:
         if poses is None:  # X4s: the tracked pass mends the calibration, the later ones use what it used
             params = dataclasses.replace(params, self_calibrate=quality != "preview" and bool(
                 getattr(self.st.cfg.process, "self_calibrate", False)),
-                sheet_check=bool(getattr(self.st.cfg.process, "sheet_check", True)))
+                sheet_check=bool(getattr(self.st.cfg.process, "sheet_check", True)),
+                relock_search=quality != "preview" and bool(getattr(self.st.cfg.process, "relock_search", False)))
         else:
             params = dataclasses.replace(params, self_calibration=_mended(self._tracked_report(sp)))
         tmp = sp.dir / f"{name}.tmp-{ctx.job.id}"

@@ -12932,6 +12932,98 @@ crossings (it needs 150). The laser-point refine moved 29 % of 4.4 M points (res
 mm) and held back 41 %. So on a 0.6 m object scanned for 9.5 minutes no step joined passes that came back
 after a long way round; that is the next thing to work on for large objects.
 
+## Make mesh: a search for the place after a long loss, off by default (2026-12-22)
+
+**The fault.** The owner's 489 s scan of the front of an engine (laptop, scan 004226) tracked for 205 s, went
+too close for 11 s and never tracked again: 8,525 lost frames to the end, though the live tracker had kept its
+place. From the code: once lost, Make mesh tries one start per frame, the last good pose turned by the gyro,
+position frozen. The registration reaches about 20 mm from its start, so once the hand has moved on, no later
+frame can register. The live scan's wider relocalisation (a second start, the free-space test, "two places fit
+alike") is not on in Make mesh; only the 1 s probation is.
+
+**Reproduced** on the simulator (plane, sphere and 5 boxes; tracked 2 s, 2.3 s too close while the hand moves on
+110 or 150 mm, then the view comes back). Main: at 15 frames a second it takes a wrong place 126-132 mm off at
+fitness 0.34-0.40 and tracks 9-11 of the 75 later frames, up to 263 mm off; at 30 frames a second and 150 mm
+it tracks the wrong copy for all 150 later frames.
+
+**The change** (`ohs/track/markerless.py`, on the tracking model only; live is untouched). On every 10th lost
+frame the tracker searches round the predicted place, within 20 mm + 150 mm/s x the time lost and at most the
+160 mm jump gate: it scores offsets on a 24 mm grid, refines at 6 mm, and registers up to 6 starts. A place is
+taken only when it registers again as the same place (within 20 mm) on 3 frames in a row, has at most 3 % of
+its points in space the model saw empty, fits at least half the median fitness of the tracked frames, and beats
+every other place registered during the loss by 0.15 of fitness on each of the 3 frames. Every clear place seen
+during a loss is remembered until the next good frame (up to 20), so on a repeating shape two places that fit
+alike stay "unsure". Registrations run only when the best score reaches 0.45; after 5 s of loss with nothing
+scoring, the search runs once a second.
+
+**Simulator, with the search on.** The four scenes above come back at the true place: 75 of 75 and 150 of 150
+later frames tracked, largest error 0.52-0.59 mm. A view that comes back turned 75 deg is found within 1 s.
+A scan that never loses tracking, and a short loss, are bit for bit as without the search.
+
+**Wrong places: three review rounds.** The first two reviews found wrong places taken on rows of identical
+boxes (50 and 200 mm off); the memory of places closed that. Third round, attacks by an independent
+reviewer, all stayed lost with 0 wrong frames: rows of pitch 30, 50 and 65 mm moved by 1 to 2.5 pitches, the
+hand turned 20 deg, a row with one distinguishing box, a lattice of 77 bosses (about 50 copies in reach), rings
+of 12, 24 and 90. A gyro bias of 0.3-0.6 deg/s still came back at 0.37-0.40 mm.
+
+**Recorded limits, not fixed.** (1) An identical copy of the part inside the reach while the true place is
+outside it (two alike parts 400 mm apart) is taken; main takes it too. (2) A mostly repeating scene with one
+distinguishing part stays lost. (3) A hand that comes back more than 160 mm from the last good pose is not found.
+
+**Cost while lost** (processor, one run each, per minute of loss): nothing of the model in view, 2.6 s at
+640x400 and 3.4 s at 1280x800; every search scoring and refused (a row), 187 s and 371 s. Tracked frames run
+no new code.
+
+**Real scan 161108** (two pistons, 98 s, this PC's Radeon 680M, Best, 1 mm):
+
+| | main | search on |
+|---|---|---|
+| frames tracked of 2,935 | 2,388 (81 %) | 2,757 (94 %) |
+| lost for good at | 80.6 s | tracked to the end from frame 2,567 |
+| time | 567-579 s | 588-590 s |
+| mesh vertices | 466,059 | 534,701 |
+| sigma median / p95, mm | 0.794 / 4.33 | 0.752 / 3.85 |
+| laser points to mesh p50 / p95, mm | 0.449 / 1.826 | 0.493 / 1.828 |
+
+The search: 16 searches, 5 refused for points in empty space, 1 place taken after 162 lost frames, 30 mm from
+the last good pose (fitness 0.74, 0.7 % in empty space, the same place on 3 frames, no rival). The 2,388 frames
+both runs track are identical to the last digit; the 369 new frames run from 87.6 s to the end of the scan.
+
+**Why it is off by default.** The stretch it brings back is at the right place but not at the right
+millimetre. Its laser points against the mesh made without it: 67-97 % within 5 mm, median 1.13-1.65 mm, where
+stretches tracked all along read 0.46-0.76 mm. Registered as a rigid piece onto that mesh, the stretch moves
+2.64 mm / 1.04 deg (87-92 s) and 3.40 mm / 0.63 deg (92-98 s); control stretches move 0.43-0.68 mm. Widths
+measured across the pistons (calipers 83.47 and 84.70 mm): cells both meshes have are unchanged, the new
+directions read 84.0-86.9 mm on the upper skirt and 83.7-86.5 mm on the lower, up to +3.4 mm. The reviewer's
+reading: the tracking model was already off where the loss began and the new stretch drifts with little
+overlap; the search did what it should. The target is sizes within 1 mm, so surface 2-3 mm off may not go into
+a mesh by default.
+
+**The setting.** `[process] relock_search = true` in `config.toml` turns it on for Make mesh (the app and
+`ohs process`; never at Preview). With it off, Make mesh is main: on scan 161108 `mesh.ply`, `mesh.stl`,
+`laser_points.ply` and `trajectory.csv` are byte-identical to main's, as are the scorecard scenes e2e-sphere
+and plate05-s0 (off and on: neither loses tracking), and `test_app_process_unchanged` passes with main's
+digests. With it on, the final code gives on scan 161108 the same `mesh.ply`, `laser_points.ply` and
+`trajectory.csv`, byte for byte, as the run the table is from (made before the score bar went from 0.6 to 0.45).
+
+**Tests.** New: `test_track_relock_search` (13), `test_track_relock_lookalike` (7), `test_relock_search_setting`
+(5); the guards failed before the change. Passed on the processor and on the card: those three,
+test_track_markerless_relock 41, test_app_pipeline_relock_probation 25, test_track_markerless 29,
+test_selfcal_make_mesh 9, test_sheet_check 34, test_app_pipeline (26 and 4 skipped; 30 on the card). On the
+processor also test_track_accel_judge 40, test_server_relock_probation_carry 1, test_app_process_unchanged 3,
+test_app_cli 49, test_app_config 23, test_server_presets 6, test_server_error_words 104. Driver timeouts
+during the card runs: none.
+
+**What this does not do.** It will probably not bring back the front-of-engine scan: there the hand came back
+further than the 160 mm reach. A test on the laptop made the lost remainder of that scan (from 218 s) as its
+own scan: 7,892 of 8,131 frames tracked (97.1 %), sigma median 0.906 mm. Placed on the first part by a
+whole-model match it had one clear place (score 0.23 against 0.009 for the next), 33 % overlap, 53 % new
+surface, and was refused on fit: 0.887 mm against the 0.7 mm limit. On overlap where both meshes are well
+measured the fit is 0.542 mm (sigma under 0.5), 0.654 (under 0.75), 0.744 (under 1.0); the spread sits on rims
+and depth steps. So the next work is: after a long loss start a new piece of the model, place it by a
+whole-model match, and judge the fit on well-measured surface; the same agreement test can then judge a
+stretch this search brings back.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

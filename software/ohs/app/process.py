@@ -232,6 +232,9 @@ class ProcessParams:
     sheet_check: bool = True
     # for a pass at given poses: ``report["self_calibration"]`` of the pass the poses come from
     self_calibration: dict | None = None
+    # a tracked markerless pass searches for its place after a long loss (``PipelineParams.relock_search``; ohs.track.
+    # markerless, "A search after a long loss"; Make mesh's ``[process] relock_search``). Off: exactly as before
+    relock_search: bool = False
 
 
 # --------------------------------------------------------------------------- depth kept between passes
@@ -1108,6 +1111,10 @@ def process_recording(
         # Make mesh: a re-lock no judge confirmed counts for the mesh once it has lasted (ohs.app.pipeline, "A re-lock
         # on probation"); off in every other pipeline (live)
         p = replace(p, pipeline=replace(p.pipeline, relock_probation=True))
+    if p.relock_search and p.pipeline.relock_search is None and p.pipeline.mode == "markerless" and p.pipeline.tracking:
+        # [process] relock_search: after a long loss the tracking model searches for its place (ohs.track.markerless,
+        # "A search after a long loss"); off by default, and in every other pipeline (live)
+        p = replace(p, pipeline=replace(p.pipeline, relock_search=True))
     export = _check_export(tuple(p.export))
     if int(p.frame_step) < 1:
         raise ValueError("frame_step must be >= 1")
@@ -1700,7 +1707,9 @@ def process_recording(
             # depth nearer than the matcher's cut (ohs.app.pipeline, "Near depth"): the setting, whether it was on, the
             # effective near limit and how many frames were searched down to it
             "near_depth": {"setting": p.pipeline.near_depth, **pipe.near_report()},
-            "fusion": asdict(pipe.fusion_params),
+            # the reconstruction model's settings, as before the search after a long loss (which only the tracking
+            # model can run: params.pipeline.relock_search_every below)
+            "fusion": {k: v for k, v in asdict(pipe.fusion_params).items() if k != "relock_search_every"},
             # the mesh model, and how deep behind a surface it takes an observation in full (None: the truncation)
             "reconstruction": {"model": pipe.recon_status, "thin_walls": p.pipeline.thin_walls,
                                "back_mm": pipe.thin_walls_mm,
@@ -1723,6 +1732,12 @@ def process_recording(
         }
         if probation.get("on"):  # the switch (PipelineParams.relock_probation), recorded only when it is on
             report["params"]["pipeline"]["relock_probation"] = True
+        # the search after a long loss as the tracking model ran it (PipelineParams.relock_search; only the tracking
+        # model's settings have it), recorded only when it is on, and what it did over the scan
+        every = getattr(getattr(pipe.tracker, "params", None), "relock_search_every", None)
+        if every:
+            report["params"]["pipeline"]["relock_search_every"] = int(every)
+            report["relock_search"] = dict(getattr(pipe.tracker, "search_counts", None) or {})
         # where the work ran (M3): the GPU or the CPU, per stage
         de = getattr(pipe, "depth_estimator", None)
         # ... and every GPU stage that failed during the scan, at the frame it failed on (REVIEW F7)
