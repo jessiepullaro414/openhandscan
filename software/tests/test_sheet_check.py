@@ -181,7 +181,9 @@ def test_the_switch_reaches_the_engine(rec, monkeypatch, tmp_path):
     man = SimpleNamespace(
         st=SimpleNamespace(cfg=cfg), _depth_caches={}, _tracked_report=ProcessManager._tracked_report,
         _scan_params=lambda sp: (rec, "markerless", 1280), _preset_acting=lambda sp: {},
-        _stage_params=lambda mode, quality, voxel, width, thin_walls=None: ProcessParams())
+        _stage_params=lambda mode, quality, voxel, width, thin_walls=None: ProcessParams(),
+        sweep_brick_files=lambda: None)  # Make mesh clears left-over brick files first: nothing to clear here
+    man.st.projects = SimpleNamespace(root=tmp_path)  # where the mesh model's bricks may wait on disk
     ctx = SimpleNamespace(job=SimpleNamespace(id="j"), check=lambda: None, cancelled=False, set_frames=lambda f: None)
     sp = SimpleNamespace(dir=tmp_path / "process", result_dir=tmp_path / "result", recording_dir=rec, live=None)
     (sp.dir / "track").mkdir(parents=True)
