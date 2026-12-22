@@ -173,7 +173,16 @@ also the tests' reference. ``"auto"`` picks the GPU when there is one.
 
 **Meshing** copies the bricks into a CPU Open3D ``VoxelBlockGrid`` (block resolution 8), in pieces of
 ``MESH_PIECE_BRICKS`` bricks (all it computes is per voxel, so the pieces change nothing; the host never holds the
-whole model at once). Its
+whole model at once). A model larger than ``MESH_WHOLE_MAX_BRICKS``, or whose grid does not fit in the free
+memory, is meshed **in parts** (2026-12-21; a 347,000-brick model ended in a crash inside Open3D): boxes of bricks
+(halved at the median along the longest side) with a border of one brick, each its own grid; of each box's mesh the
+triangles whose centre lies in the box are kept (a triangle and every vertex and normal it needs depend on voxels
+at most two away, all in the box and its border, so they are the whole grid's, bit for bit), and the boxes' meshes
+are joined by the vertices' bits (position, normal, colour; where two vertices of one mesh share those, a vertex at
+a grid point that Open3D makes once for each edge ending there, by a hash of the triangles around it): after
+:func:`ohs.mesh.order.order_mesh` the mesh is the whole grid's byte for byte, except coincident vertices of
+zero-area triangles near a box side (a voxel exactly 0 among voxels of one sign: its vertices share their bits and
+their star), which are joined into one; no surface changes. Its
 ``weight`` is ``nobs``, so ``weight_threshold`` keeps meaning "fused more than so many times", and
 its ``color`` carries ``(sigma, nlook, wsum)``, which marching cubes interpolates like a colour
 (Open3D scales colours by 1/255 on the way out; undone here).
@@ -265,6 +274,28 @@ SPILL_SHARE = 0.125  # a pool at its card share moves at least this share of it 
 MOVE_PIECE_BRICKS = 16384
 HOST_MARGIN_BYTES = 2 << 30
 MESH_PIECE_BRICKS = 4096
+# Meshing in parts (module docstring, "Meshing"): what Open3D's grid and its marching cubes take a brick (measured
+# 2026-12-21 at 1 mm on 19,002 bricks: the grid 10.5 KB, the marching cubes' own arrays 10.5 KB more at their peak),
+# and what meshing takes beyond that (the pieces of MESH_PIECE_BRICKS worked out at a time, ~250 MB, and room). A model
+# whose grid does not fit in the free memory is meshed in parts of at most half of what is free (the other half for
+# the mesh they add up to), none smaller than MESH_MIN_PART_BRICKS: without even that, MemoryError
+MESH_BYTES_PER_BRICK = 22 * 1024
+MESH_SPARE_BYTES = 1 << 30
+MESH_MIN_PART_BRICKS = 512
+# ... and above this many bricks always in parts, whatever is free: the whole-model grid has been seen to work up to the
+# 8 GB laptop's card share (131,056 bricks) and to end in a crash inside Open3D at ~347,000 (2026-12-21, cause not
+# proven: memory, or a limit of Open3D's at that size); no part has more than MESH_MAX_PART_BRICKS
+MESH_WHOLE_MAX_BRICKS = 131056
+MESH_MAX_PART_BRICKS = 65536
+# the table of the bricks in the computer's memory grows by half of itself, but by at most this many rows at once (1 GB
+# at 16 channels): its growth's headroom is checked against the free memory with each move (_host_reserve)
+HOST_GROW_ROWS = 2 * 16384
+# mesh_sigma_terms works out the 2-ring of this many vertices at a time on a larger mesh (the same values; measured
+# 2026-12-21: the whole 2-ring at once took ~1.4 KB a vertex at its peak, 15 GB for a mesh of 347,000 bricks)
+SIGMA_ROWS = 1 << 18
+# in parts, what the parts' meshes and the joined mesh with the join's temporaries hold at once, a brick of the whole
+# model (measured 2026-12-21: parts 2.1 KB, joined 2.7 KB, the join's peak below the value here; see _mesh_plan)
+MESH_JOIN_BYTES_PER_BRICK = 8 * 1024
 _CANARY = 0x5AC3E197  # the self-check's pattern (module docstring, "Short launches")
 _CANARY_WORDS = 4096
 # The block search (module docstring): the default of the constructor's ``block_search`` (internal: no setting).
@@ -846,16 +877,37 @@ def mesh_sigma_terms(V: np.ndarray, F: np.ndarray, N: np.ndarray, voxel_mm: floa
     E.sum_duplicates()
     A = (E + E.T).astype(np.float32)
     A.data[:] = 1.0
-    A2 = A @ A  # its pattern: paths of two edges = the vertex itself, its neighbours and theirs
-    A2.data[:] = 1.0
     Nn = np.asarray(N, dtype=np.float64)
-    Nm = A2 @ Nn
-    Nm /= np.maximum(np.linalg.norm(Nm, axis=1, keepdims=True), 1e-12)
-    curv = 1.0 - np.clip((Nn * Nm).sum(1), -1.0, 1.0)
-    ptr = A2.indptr
-    has = ptr[1:] > ptr[:-1]
-    curv2 = np.zeros(n)
-    curv2[has] = np.maximum.reduceat(curv[A2.indices], ptr[:-1][has])
+    step = max(1, int(SIGMA_ROWS))
+    if n <= step:
+        A2 = A @ A  # its pattern: paths of two edges = the vertex itself, its neighbours and theirs
+        A2.data[:] = 1.0
+        Nm = A2 @ Nn
+        Nm /= np.maximum(np.linalg.norm(Nm, axis=1, keepdims=True), 1e-12)
+        curv = 1.0 - np.clip((Nn * Nm).sum(1), -1.0, 1.0)
+        ptr = A2.indptr
+        has = ptr[1:] > ptr[:-1]
+        curv2 = np.zeros(n)
+        curv2[has] = np.maximum.reduceat(curv[A2.indices], ptr[:-1][has])
+    else:  # the same, SIGMA_ROWS rows of A2 at a time (a row of A @ A is the row of A times A: the same sums)
+        Nm = np.empty((n, 3))
+        for r0 in range(0, n, step):
+            B = A[r0:r0 + step] @ A
+            B.data[:] = 1.0
+            Nm[r0:r0 + step] = B @ Nn
+        Nm /= np.maximum(np.linalg.norm(Nm, axis=1, keepdims=True), 1e-12)
+        curv = 1.0 - np.clip((Nn * Nm).sum(1), -1.0, 1.0)
+        del Nm
+        has = np.zeros(n, dtype=bool)
+        curv2 = np.zeros(n)
+        for r0 in range(0, n, step):
+            B = A[r0:r0 + step] @ A
+            ptr = B.indptr
+            h = ptr[1:] > ptr[:-1]
+            has[r0:r0 + step] = h
+            part = np.zeros(len(h))
+            part[h] = np.maximum.reduceat(curv[B.indices], ptr[:-1][h])
+            curv2[r0:r0 + step] = part
     out = (A_CURV * k) ** 2 * np.clip(curv2, 0.0, None)
     if parts:
         curv_part = out.copy()
@@ -872,6 +924,144 @@ def mesh_sigma_terms(V: np.ndarray, F: np.ndarray, N: np.ndarray, voxel_mm: floa
         if parts:
             border_part = border * border
     return (curv_part, border_part) if parts else out
+
+
+def _o3d_memory(fn: Any, what: str, need: int) -> Any:
+    """``fn()``, an Open3D call; Open3D's own words for memory it could not have (it raises ``RuntimeError``, "CPU
+    malloc failed", which the pipeline would take for an empty model) become :class:`MemoryError` saying what was
+    needed and what is free."""
+    try:
+        return fn()
+    except RuntimeError as e:
+        s = str(e)
+        if not any(w in s for w in ("malloc failed", "Unable to allocate", "bad_alloc", "out of memory")):
+            raise
+        free = available_bytes()
+        raise MemoryError(f"Open3D had no memory for {what} (about {need / 2**30:.1f} GB needed"
+                          + ("" if free is None else f", {free / 2**30:.1f} GB free") + ")") from e
+
+
+def _mesh_boxes(keys: np.ndarray, budget: int) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """The parts of a model of bricks ``keys`` (M,3) for meshing in parts (module docstring, "Meshing"): boxes made by
+    halving at the median brick along the longest side until a box's bricks and the border of one brick around it
+    are at most ``budget`` (or the box is one brick). Each ``(lo, hi, sel)``: the box ``lo <= key < hi`` (brick
+    coordinates, float, +-inf at the outside: the boxes fill space) and ``sel``, the ascending indices of the bricks
+    with ``lo - 1 <= key <= hi`` (the box and its border)."""
+    keys = np.asarray(keys, dtype=np.int64)
+    out = []
+    todo = [(np.arange(len(keys)), np.full(3, -np.inf), np.full(3, np.inf), np.arange(len(keys)))]
+    while todo:
+        own, lo, hi, cand = todo.pop()
+        kc = keys[cand]
+        sel = cand[np.all((kc >= lo - 1) & (kc <= hi), axis=1)]
+        k = keys[own]
+        ext = k.max(axis=0) - k.min(axis=0)
+        a = int(np.argmax(ext))
+        if len(sel) <= budget or ext[a] == 0:
+            out.append((lo, hi, sel))
+            continue
+        cut = max(int(np.median(k[:, a])), int(k[:, a].min()) + 1)
+        left = k[:, a] < cut
+        hi1, lo2 = hi.copy(), lo.copy()
+        hi1[a] = lo2[a] = cut
+        todo.append((own[~left], lo2, hi, sel))
+        todo.append((own[left], lo, hi1, sel))
+    return out
+
+
+def _part_mesh(V: np.ndarray, F: np.ndarray, N: np.ndarray, C: np.ndarray, lo: np.ndarray, hi: np.ndarray,
+               voxel_mm: float) -> tuple | None:
+    """One part's own surface (module docstring, "Meshing"): of Open3D's mesh of the part's grid (``V`` / ``N`` /
+    ``C`` float32, ``F``), the triangles whose centre is in the box ``lo <= x < hi`` (mm) and the vertices they use:
+    ``(V, F, joint, keys, None, N, C)``. ``joint``: the vertices another part may use too (within 1.5 voxels of the
+    box's sides, or outside it); ``keys`` (their count, 13) uint32: their identity, the bits of position, normal and
+    colour, and where a vertex has those in common with another of this mesh (one at a grid point: Open3D makes one
+    for each edge that ends there) a hash of the triangles around it. None when no own triangle."""
+    cen = (V[F[:, 0]].astype(np.float64) + V[F[:, 1]] + V[F[:, 2]]) / 3.0
+    own = np.all((cen >= lo) & (cen < hi), axis=1)
+    del cen
+    if not own.any():
+        return None
+    Fo = F[own]
+    used = np.zeros(len(V), dtype=bool)
+    used[Fo.ravel()] = True
+    m = 1.5 * float(voxel_mm)
+    near = ~np.all((V >= lo + m) & (V < hi - m), axis=1)  # may be shared, or a twin of one that may
+    nk = np.flatnonzero(near)
+    key = np.zeros((len(nk), 13), dtype=np.uint32)
+    key[:, 0:3] = V[nk].view(np.uint32)
+    key[:, 3:6] = N[nk].view(np.uint32)
+    key[:, 6:9] = C[nk].view(np.uint32)
+    if len(nk):
+        _, inv, cnt = np.unique(np.ascontiguousarray(key[:, :9]).view(np.dtype((np.void, 36))).ravel(),
+                                return_inverse=True, return_counts=True)
+        twin = np.zeros(len(V), dtype=bool)
+        twin[nk[cnt[inv.ravel()] > 1]] = True
+        amb = np.flatnonzero(twin & used)
+        if len(amb):
+            key[np.searchsorted(nk, amb), 9:13] = _star_hashes(V, F, N, C, amb)
+    joint = (near & used)[used]
+    remap = np.cumsum(used) - 1
+    return (V[used], remap[Fo], joint, key[(used & near)[nk]], None, N[used], C[used])
+
+
+def _star_hashes(V: np.ndarray, F: np.ndarray, N: np.ndarray, C: np.ndarray, verts: np.ndarray) -> np.ndarray:
+    """(len(verts), 4) uint32: for each of ``verts`` a hash of the triangles of ``F`` around it, each as the bits of
+    its three vertices (position, normal, colour) from the one whose bits are smallest, winding kept: the same in
+    every part that has the vertex with all its triangles, and different for two vertices at one point."""
+    import hashlib
+
+    vb = np.ascontiguousarray(np.hstack([V.view(np.uint32), N.view(np.uint32), C.view(np.uint32)]))
+    is_t = np.zeros(len(V), dtype=bool)
+    is_t[verts] = True
+    tri = np.flatnonzero(is_t[F].any(axis=1))
+    T = F[tri]
+    # each triangle turned to start at its smallest vertex (by bits; ties by the next ones)
+    rk = np.unique(vb.view(np.dtype((np.void, 36))).ravel(), return_inverse=True)[1].ravel()
+    R = rk[T]
+    best = T.copy()
+    bestR = R.copy()
+    for s in (1, 2):
+        Rs, Ts = np.roll(R, -s, axis=1), np.roll(T, -s, axis=1)
+        smaller = (Rs[:, 0] < bestR[:, 0]) | ((Rs[:, 0] == bestR[:, 0]) & (
+            (Rs[:, 1] < bestR[:, 1]) | ((Rs[:, 1] == bestR[:, 1]) & (Rs[:, 2] < bestR[:, 2]))))
+        best[smaller], bestR[smaller] = Ts[smaller], Rs[smaller]
+    pv, pt = [], []
+    for j in range(3):
+        h = is_t[T[:, j]]
+        pv.append(T[h, j])
+        pt.append(np.flatnonzero(h))
+    pv, pt = np.concatenate(pv), np.concatenate(pt)
+    o = np.lexsort((bestR[pt, 2], bestR[pt, 1], bestR[pt, 0], pv))
+    pv, pt = pv[o], pt[o]
+    starts = np.flatnonzero(np.r_[True, pv[1:] != pv[:-1]])
+    ends = np.r_[starts[1:], len(pv)]
+    out = np.zeros((len(V), 4), dtype=np.uint32)
+    for s, e in zip(starts, ends):
+        out[pv[s]] = np.frombuffer(hashlib.blake2b(vb[best[pt[s:e]]].tobytes(), digest_size=16).digest(), np.uint32)
+    return out[verts]
+
+
+def _join_parts(parts: list) -> tuple:
+    """The parts' surfaces (:func:`_part_mesh`) as one mesh ``(V float64, F int64, N float64, C float32)``: a vertex
+    two parts share (the same identity) once, the first part's."""
+    nv = np.array([len(p[0]) for p in parts], dtype=np.int64)
+    off = np.r_[0, np.cumsum(nv)[:-1]]
+    gid = np.arange(int(nv.sum()), dtype=np.int64)
+    jpos = np.concatenate([o + np.flatnonzero(p[2]) for o, p in zip(off, parts)])
+    if len(jpos):
+        jk = np.ascontiguousarray(np.concatenate([p[3] for p in parts]))
+        _, first, inv = np.unique(jk.view(np.dtype((np.void, jk.shape[1] * 4))).ravel(), return_index=True,
+                                  return_inverse=True)
+        gid[jpos] = jpos[first[inv.ravel()]]
+        del jk, first, inv
+    keep = gid == np.arange(len(gid))
+    new = np.cumsum(keep) - 1
+    F = np.concatenate([new[gid[o + p[1]]] for o, p in zip(off, parts)]).astype(np.int64)
+    V = np.concatenate([p[0] for p in parts])[keep].astype(np.float64)
+    N = np.concatenate([p[5] for p in parts])[keep].astype(np.float64)
+    C = np.concatenate([p[6] for p in parts])[keep]
+    return V, F, N, C
 
 
 def _incidence_model() -> tuple[float, float]:
@@ -1405,16 +1595,17 @@ class ConfidenceTsdf:
     def _host_reserve(self, m: int) -> np.ndarray:
         """``m`` free rows of the table (ascending), growing it when there are too few. The growth is checked
         against the computer's free memory first (:func:`ohs.hostmem.available_bytes`): it must leave
-        ``HOST_MARGIN_BYTES``, one more move and the grid that meshing makes of the whole model free, or
-        :class:`MemoryError` is raised with nothing changed."""
+        ``HOST_MARGIN_BYTES``, one more move and the grid of one part of the meshing (``MESH_MAX_PART_BRICKS``: the
+        mesh is made in parts above ``MESH_WHOLE_MAX_BRICKS``) free, or :class:`MemoryError` is raised with nothing
+        changed. The table grows by half of itself, but by at most ``HOST_GROW_ROWS`` rows beyond the move."""
         if len(self._hfree) < m:
             live = len(self._h_row)
-            cap = max(self._hcap, int(np.ceil(1.5 * (live + m))))
+            cap = max(self._hcap, live + m + min(int(np.ceil(0.5 * (live + m))), int(HOST_GROW_ROWS)))
             free = available_bytes()
             if free is not None:
                 total = self.n_bricks + live
                 need = ((cap - self._hcap) * self._row_bytes() + HOST_MARGIN_BYTES + m * self._row_bytes()
-                        + total * (12 + 20 * NVOX))
+                        + min(total, int(MESH_MAX_PART_BRICKS)) * (12 + 20 * NVOX))
                 if free < need:
                     raise MemoryError(f"{free / 2 ** 30:.1f} GB free, {need / 2 ** 30:.1f} GB needed to move "
                                       f"{m} bricks to the computer's memory")
@@ -2316,11 +2507,13 @@ class ConfidenceTsdf:
             out[c] = a.reshape(m, BRICK, BRICK, BRICK)
         return out
 
-    def to_open3d(self, o3d: Any, o3c: Any) -> Any:
+    def to_open3d(self, o3d: Any, o3c: Any, sel: np.ndarray | None = None) -> Any:
         """A CPU ``VoxelBlockGrid`` (block resolution 8): ``tsdf`` / trunc, ``weight`` = observations,
         ``color`` = ``(sigma mm, independent looks, weight sum)``; ``None`` when empty. The bricks are copied and
         worked out in pieces of ``MESH_PIECE_BRICKS`` (module docstring, "Meshing"): every value is per voxel, so
-        the grid is the one a single piece gives."""
+        the grid is the one a single piece gives. ``sel``: only these bricks (ascending indices into the model's
+        bricks: the pool's, then those in the computer's memory by row; meshing in parts), each with the values it
+        has in the whole grid. Open3D without memory for the grid: :class:`MemoryError`."""
         n = self.n_bricks
         self._wait()  # the last frame's fusion
         self.self_check()  # a driver reset part way must not become a mesh
@@ -2329,11 +2522,15 @@ class ConfidenceTsdf:
         if n == 0 and not len(rows):
             return None
         keys = np.concatenate([self._keys[:n], self._hkeys[rows]])
-        vbg = o3d.t.geometry.VoxelBlockGrid(
+        if sel is not None:
+            keys = keys[sel]
+        need_b = len(keys) * MESH_BYTES_PER_BRICK // 2
+        vbg = _o3d_memory(lambda: o3d.t.geometry.VoxelBlockGrid(
             attr_names=("tsdf", "weight", "color"), attr_dtypes=(o3c.float32, o3c.float32, o3c.float32),
             attr_channels=((1), (1), (3)), voxel_size=self.voxel_mm, block_resolution=BRICK,
-            block_count=int(len(keys) + 64), device=o3c.Device("CPU:0"))
-        buf, _ = vbg.hashmap().activate(o3c.Tensor(np.ascontiguousarray(keys, np.int32)))
+            block_count=int(len(keys) + 64), device=o3c.Device("CPU:0")), f"the grid of {len(keys):,} blocks", need_b)
+        buf, _ = _o3d_memory(lambda: vbg.hashmap().activate(o3c.Tensor(np.ascontiguousarray(keys, np.int32))),
+                             f"the grid of {len(keys):,} blocks", need_b)
         idx = buf.cpu().numpy().astype(np.int64)
         tsdf, weight, color = (vbg.attribute(a).numpy() for a in ("tsdf", "weight", "color"))
         need = ("tsdf", "wsum", "m2", "nobs", "nlook", "mxc", "hnear", "snh2")
@@ -2343,15 +2540,32 @@ class ConfidenceTsdf:
 
         def pieces():
             for b0 in range(0, n, step):
-                yield b0, min(n, b0 + step), self._download(b0, min(n, b0 + step), need)
+                b1 = min(n, b0 + step)
+                if sel is None:
+                    yield slice(b0, b1), self._download(b0, b1, need)
+                    continue
+                p0, p1 = (int(p) for p in np.searchsorted(sel, (b0, b1)))
+                if p1 > p0:  # the chosen ones of these (on the graphics card: the piece read, as above, then picked)
+                    m = sel[p0:p1]
+                    if self.dev is None:
+                        yield slice(p0, p1), {c: self._bufs[c].reshape(-1, BRICK, BRICK, BRICK)[m] for c in need}
+                    else:
+                        yield slice(p0, p1), {c: a[m - b0] for c, a in self._download(b0, b1, need).items()}
             for r0 in range(0, len(rows), step):
                 r = rows[r0:r0 + step]
-                yield n + r0, n + r0 + len(r), {c: self._htab[c][r].reshape(-1, BRICK, BRICK, BRICK) for c in need}
+                if sel is None:
+                    yield slice(n + r0, n + r0 + len(r)), {c: self._htab[c][r].reshape(-1, BRICK, BRICK, BRICK)
+                                                           for c in need}
+                    continue
+                p0, p1 = (int(p) for p in np.searchsorted(sel, (n + r0, n + r0 + len(r))))
+                if p1 > p0:
+                    rr = rows[sel[p0:p1] - n]
+                    yield slice(p0, p1), {c: self._htab[c][rr].reshape(-1, BRICK, BRICK, BRICK) for c in need}
 
-        for b0, b1, ch in pieces():
+        for at, ch in pieces():
             sig = voxel_sigma(ch["wsum"], ch["m2"], ch["nobs"], ch["nlook"], ch["mxc"], ch["hnear"], ch["snh2"],
                               voxel_mm=self.voxel_mm)
-            i = idx[b0:b1]
+            i = idx[at]
             tsdf[i] = np.clip(self.fused_tsdf(ch) / np.float32(self.trunc_mm), -1.0, 1.0)[..., None]
             weight[i] = ch["nobs"][..., None]
             color[i] = np.stack([sig, ch["nlook"], ch["wsum"]], axis=-1)
@@ -2394,29 +2608,26 @@ class ConfidenceTsdf:
         plus ``looks`` (N,) float32 with ``with_looks``: each vertex's count of independent looks
         (``nlook``, interpolated by marching cubes from the voxels as the sigma is; asking for it
         changes nothing else). ``ordered`` (default): in the fixed order of
-        :func:`ohs.mesh.order.order_mesh`; False: Open3D's own order, unsorted (a mesh only drawn)."""
-        import open3d as o3d
-        import open3d.core as o3c
+        :func:`ohs.mesh.order.order_mesh`; False: Open3D's own order, unsorted (a mesh only drawn).
 
+        A model whose grid does not fit in the free memory is meshed in parts (module docstring, "Meshing"), which
+        give the same mesh; when not even a part fits, or Open3D has no memory, :class:`MemoryError` saying what was
+        needed and what was free (never an empty mesh)."""
         empty = (np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 3)))
         extra = (np.zeros(0, np.float32),) * (int(with_sigma) + int(with_looks))
-        vbg = self.to_open3d(o3d, o3c) if self.n_integrated else None
-        mesh = None if vbg is None else vbg.extract_triangle_mesh(weight_threshold=self._threshold(weight_threshold))
-        if mesh is None or len(mesh.vertex.positions) == 0:
+        raw = self._marching_cubes(self._threshold(weight_threshold)) if self.n_integrated else None
+        if raw is None:
             return (*empty, *extra)
-        V = mesh.vertex.positions.cpu().numpy().astype(np.float64)
-        F = mesh.triangle.indices.cpu().numpy().astype(np.int64)
-        N = mesh.vertex.normals.cpu().numpy().astype(np.float64)
+        V, F, N, C = raw
+        del raw
         if ordered:
             from ohs.mesh.order import order_mesh
 
             # Open3D lists the same mesh in another order on every call: put it in one fixed order (the
             # colour channels are sort keys whether asked for or not, so asking changes nothing else)
-            V, F, N, C = order_mesh(V, F, N, mesh.vertex.colors.cpu().numpy())
+            V, F, N, C = order_mesh(V, F, N, C)
         if not (with_sigma or with_looks):
             return V, F, N
-        if not ordered:
-            C = mesh.vertex.colors.cpu().numpy()
         out: tuple = (V, F, N)
         if with_sigma:
             s = (C[:, 0] * np.float32(255.0)).astype(np.float64)
@@ -2427,20 +2638,163 @@ class ConfidenceTsdf:
 
     def extract_points(self, weight_threshold: float | None = None, with_sigma: bool = False) -> tuple:
         """Zero-crossing points ``(P (N,3) mm, N (N,3))``, plus ``sigma`` (N,) mm with ``with_sigma``
-        (the voxels' sigma only: points have no mesh to take curvature and border from)."""
+        (the voxels' sigma only: points have no mesh to take curvature and border from). In parts as
+        :meth:`extract_mesh` when the grid does not fit (the same points, in another order)."""
         import open3d as o3d
         import open3d.core as o3c
 
         empty = (np.zeros((0, 3)), np.zeros((0, 3)))
-        vbg = self.to_open3d(o3d, o3c) if self.n_integrated else None
-        pcd = None if vbg is None else vbg.extract_point_cloud(weight_threshold=self._threshold(weight_threshold))
-        if pcd is None or pcd.is_empty():
-            return (*empty, np.zeros(0, np.float32)) if with_sigma else empty
-        P = pcd.point.positions.cpu().numpy().astype(np.float64)
-        N = pcd.point.normals.cpu().numpy().astype(np.float64)
+        thr = self._threshold(weight_threshold)
+        budget = self._mesh_plan() if self.n_integrated else None
+        if budget is None:
+            try:
+                vbg = self.to_open3d(o3d, o3c) if self.n_integrated else None
+                pcd = None if vbg is None else _o3d_memory(lambda: vbg.extract_point_cloud(weight_threshold=thr),
+                                                           "the points", self._mesh_bytes())
+                if pcd is None or pcd.is_empty():
+                    return (*empty, np.zeros(0, np.float32)) if with_sigma else empty
+                P = pcd.point.positions.cpu().numpy().astype(np.float64)
+                N = pcd.point.normals.cpu().numpy().astype(np.float64)
+                S = (pcd.point.colors.cpu().numpy()[:, 0] * np.float32(255.0)).astype(np.float32) if with_sigma else None
+            except MemoryError as e:
+                budget = self._mesh_plan(after=e)
+                vbg = pcd = None
+        if budget is not None:
+            parts = []
+            for _, _, _, _, P_, N_, C_ in self._parts(o3d, o3c, budget, thr, points=True):
+                parts.append((P_, N_, C_[:, 0].copy()))
+            if not parts:
+                return (*empty, np.zeros(0, np.float32)) if with_sigma else empty
+            P = np.concatenate([p[0] for p in parts]).astype(np.float64)
+            N = np.concatenate([p[1] for p in parts]).astype(np.float64)
+            S = (np.concatenate([p[2] for p in parts]) * np.float32(255.0)).astype(np.float32) if with_sigma else None
         if not with_sigma:
             return P, N
-        return P, N, (pcd.point.colors.cpu().numpy()[:, 0] * np.float32(255.0)).astype(np.float32)
+        return P, N, S
+
+    # ------------------------------------------------------------------ meshing in parts (module docstring, "Meshing")
+    def _mesh_bytes(self, n: int | None = None) -> int:
+        """What meshing ``n`` bricks at once needs (bytes; default the whole model)."""
+        if n is None:
+            n = self.n_bricks + len(self._h_enc)
+        return int(n) * MESH_BYTES_PER_BRICK + MESH_SPARE_BYTES
+
+    def _mesh_plan(self, after: MemoryError | None = None) -> int | None:
+        """``None``: the whole model at once, as always: a model of at most ``MESH_WHOLE_MAX_BRICKS`` bricks whose own
+        grid (``MESH_BYTES_PER_BRICK`` a brick) fits in the free memory, or when the free memory is not known, and a
+        model without bricks (the empty mesh). Else the most bricks a part may have: of what is free beyond
+        ``MESH_SPARE_BYTES`` and the joined mesh of the whole model (``MESH_JOIN_BYTES_PER_BRICK``), half for a
+        part's grid and half for its mesh, at most ``MESH_MAX_PART_BRICKS`` (also the part when the free memory is
+        not known). ``after``: the whole model at once just failed for lack of memory: parts in any case.
+        :class:`MemoryError` when not even a part of ``MESH_MIN_PART_BRICKS`` fits, for a model at or under the line only
+        after its whole grid failed (before, it is tried as always)."""
+        total = self.n_bricks + len(self._h_enc)
+        over = total > MESH_WHOLE_MAX_BRICKS  # never the whole grid above what it is known to work at
+        free = available_bytes()
+        if after is None and (total == 0 or (not over and (free is None or free >= total * MESH_BYTES_PER_BRICK))):
+            return None
+        # chosen by size: said at debug level (a live snapshot of a large model comes here every time); after a
+        # failure of the whole grid: a warning
+        say = log.debug if after is None else log.warning
+        if free is None:
+            say("confidence TSDF: the mesh is made in parts (%d blocks)%s", total,
+                "" if after is None else f" after: {after}")
+            return int(MESH_MAX_PART_BRICKS)
+        joined = total * MESH_JOIN_BYTES_PER_BRICK
+        budget = min(int(MESH_MAX_PART_BRICKS), int((free - MESH_SPARE_BYTES - joined) // (2 * MESH_BYTES_PER_BRICK)))
+        if budget < MESH_MIN_PART_BRICKS and after is None and not over:
+            # no part can be planned, but the old code would have tried the whole grid (the page file may hold it):
+            # it still does; if that fails, the MemoryError below (after=...)
+            return None
+        if budget < MESH_MIN_PART_BRICKS:
+            need = MESH_SPARE_BYTES + joined + 2 * MESH_MIN_PART_BRICKS * MESH_BYTES_PER_BRICK
+            raise MemoryError(f"making the mesh needs at least {need / 2**30:.1f} GB of free memory (its model has "
+                              f"{total:,} blocks, {total * MESH_BYTES_PER_BRICK / 2**30:.1f} GB at once); "
+                              f"{free / 2**30:.1f} GB is free")
+        say("confidence TSDF: the mesh is made in parts (%d blocks, %.1f GB at once, %.1f GB free)%s",
+            total, total * MESH_BYTES_PER_BRICK / 2 ** 30, free / 2 ** 30, "" if after is None else f" after: {after}")
+        return budget
+
+    def _marching_cubes(self, thr: float) -> tuple | None:
+        """``(V float64, F int64, N float64, C float32)`` of Open3D's marching cubes in its own order (C: the colour,
+        ``(sigma, looks, weight sum) / 255``), or None when there is no surface: of the whole grid when it fits
+        (:meth:`_mesh_plan`), else in parts (:meth:`_parts`, joined: the same mesh)."""
+        import open3d as o3d
+        import open3d.core as o3c
+
+        budget = self._mesh_plan()
+        if budget is None:
+            try:
+                free = available_bytes()
+                log.debug("confidence TSDF: meshing %d blocks at once (about %.1f GB; %s free)",
+                         self.n_bricks + len(self._h_enc), self._mesh_bytes() / 2 ** 30,
+                         "not known" if free is None else f"{free / 2 ** 30:.1f} GB")
+                vbg = self.to_open3d(o3d, o3c)
+                if vbg is None:
+                    return None
+                mesh = _o3d_memory(lambda: vbg.extract_triangle_mesh(weight_threshold=thr), "the marching cubes",
+                                   self._mesh_bytes())
+                del vbg  # let the grid go before the mesh is worked on
+                if len(mesh.vertex.positions) == 0:
+                    return None
+                return (mesh.vertex.positions.cpu().numpy().astype(np.float64),
+                        mesh.triangle.indices.cpu().numpy().astype(np.int64),
+                        mesh.vertex.normals.cpu().numpy().astype(np.float64), mesh.vertex.colors.cpu().numpy())
+            except MemoryError as e:  # the estimate was short: the grid and what was made of it are gone again
+                vbg = mesh = None
+                e.__traceback__ = None  # its frames would hold the failed grid while a new error is passed on
+                budget = self._mesh_plan(after=e)
+        parts = list(self._parts(o3d, o3c, budget, thr))
+        if not parts:
+            return None
+        return _join_parts(parts)
+
+    def _parts(self, o3d: Any, o3c: Any, budget: int, thr: float, points: bool = False):
+        """Each part's surface (module docstring, "Meshing"): ``(V f32, F int64, joint, keys, P, N, C)``. Meshes:
+        ``V`` / ``N`` / ``C`` of the vertices its own triangles ``F`` use (``P`` is ``V``), ``joint`` those another
+        part may share and ``keys`` their identity (:func:`_part_mesh`). Points (``points``): ``P`` / ``N`` / ``C``
+        of the points in its own box, the rest None."""
+        n = self.n_bricks
+        rows = self._host_live_rows()
+        keys = np.concatenate([self._keys[:n], self._hkeys[rows]]).astype(np.int64)
+        boxes = _mesh_boxes(keys, budget)
+        log.debug("confidence TSDF: meshing %d blocks in %d parts of at most %d", len(keys), len(boxes),
+                 max(len(b[2]) for b in boxes))
+        del keys
+        vs = float(self.voxel_mm)
+        for lo, hi, sel in boxes:
+            free = available_bytes()
+            need = self._mesh_bytes(len(sel))
+            if free is not None and free < need:
+                raise MemoryError(f"making the mesh in parts: the next part ({len(sel):,} blocks) needs "
+                                  f"{need / 2**30:.1f} GB of free memory; {free / 2**30:.1f} GB is free")
+            vbg = self.to_open3d(o3d, o3c, sel)
+            if points:
+                pcd = _o3d_memory(lambda g=vbg: g.extract_point_cloud(weight_threshold=thr), "the points", need)
+                del vbg
+                if pcd.is_empty():
+                    continue
+                P = pcd.point.positions.cpu().numpy().copy()
+                own = np.all((P >= lo * (BRICK * vs)) & (P < hi * (BRICK * vs)), axis=1)
+                got = (None, None, None, None, P[own], pcd.point.normals.cpu().numpy()[own],
+                       pcd.point.colors.cpu().numpy()[own]) if own.any() else None
+                del pcd, P, own  # this part's Open3D objects and arrays go before the next part's grid is made
+                if got is not None:
+                    yield got
+                continue
+            mesh = _o3d_memory(lambda g=vbg: g.extract_triangle_mesh(weight_threshold=thr), "the marching cubes", need)
+            del vbg
+            if len(mesh.vertex.positions) == 0:
+                continue
+            V = mesh.vertex.positions.cpu().numpy().copy()
+            F = mesh.triangle.indices.cpu().numpy().astype(np.int64)
+            N = mesh.vertex.normals.cpu().numpy().copy()
+            C = mesh.vertex.colors.cpu().numpy().copy()
+            del mesh
+            got = _part_mesh(V, F, N, C, lo * (BRICK * vs), hi * (BRICK * vs), vs)
+            del V, F, N, C  # this part's whole mesh goes before the next part's grid is made (its own part is kept)
+            if got is not None:
+                yield got
 
     def close(self) -> None:
         """Release the GPU buffers (the volume is unusable afterwards)."""

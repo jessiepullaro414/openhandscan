@@ -12789,6 +12789,69 @@ remains to try is in the registration itself: pull in with the long band, then r
 take the model's known forward reading out of the step. Not built. Runs: `scratch\pullin` (`REPORT2.md`,
 `sc_table_old_new.md` processor, `sc_table_gpu.md` and `sc_table_gpu_t4g.md` card, `run_gpu3..5.out`).
 
+## A large mesh model is meshed in parts, and a meshing failure is an error, not an empty mesh (2026-12-22)
+
+**What happened.** Two long scans on the owner's NVIDIA laptop (8 GB card, 32 GB of memory, main 62d5800, 1 mm):
+a 445 s scan and a 568 s scan of a whole engine. Both times the mesh model outgrew the card's share (131,056
+bricks, 4 GB), 216,082 and 225,812 bricks waited in the computer's memory, the next move was refused ("4.1 GB
+free, 9.6 GB needed" and "8.3 GB free, 9.4 GB needed to move 16382 bricks"), new surface was no longer fused,
+and at the end Make mesh died inside Open3D.dll (access violation, offsets 0x64f72a8 and 0x64f6e2c) with no
+Python error, no report and no mesh. On the second scan the refusal came at about frame 9,400 of 16,706: the
+last 44 % of the scan was not in the model. The same scan made at 2 mm finished in 1,338 s.
+
+**What is proven and what is not.** The 9.6 GB "needed" was 4.07 GB of growth room for the table of waiting
+bricks (it grew by half of itself), 2 GB of margin, 0.54 GB for the move and 3.56 GB kept back for one Open3D
+grid of the whole model (347,138 bricks at 10.25 KB). The native crash is NOT reproduced: with a per-process
+memory limit on a 19,002-brick model Open3D raised a Python error at every limit tried and never died, and the
+second crash came with 8.3 GB free. So its cause is one of two things not told apart: memory, or a size limit
+inside Open3D near 350,000 blocks. Meshing in parts avoids both.
+
+**The change** (`ohs/track/recon_tsdf.py`, `ohs/app/pipeline.py`):
+- A model of more than `MESH_WHOLE_MAX_BRICKS` = 131,056 bricks (the size the one-grid path is known to work
+  at), or one whose grid does not fit in the free memory, is meshed in boxes of at most 65,536 bricks, each with
+  a border of one brick, each keeping the triangles whose centre lies in it; the parts are joined on the exact
+  bits of every vertex. After `order_mesh` the result equals the one-grid mesh byte for byte (vertices,
+  triangles, normals, sigma, looks), except that coincident vertices of zero-area triangles near a box side are
+  joined into one; no surface changes. At or under the line, with enough memory or with the figure unknown,
+  today's path runs unchanged; with too little memory even for parts it is still tried as before.
+- Open3D running out of memory is a `MemoryError` that says what was needed and what was free. Make mesh no
+  longer keeps an empty mesh when Open3D fails (`mesh_with_sigma` raised nothing before and saved it); the job
+  fails with its existing sentence. The live snapshot draws nothing, as before.
+- A move to the computer's memory keeps back one part's grid, not the whole model's, and the table of waiting
+  bricks grows by at most 32,768 rows beyond the move (the same as before under 65,536 rows). On the second
+  scan's figures the refused move would have needed about 4.3 GB against 8.3 GB free.
+- `mesh_sigma_terms` works in blocks of 262,144 rows on larger meshes (identical values; peak 37 against 45 KB
+  a brick at 575,000 vertices).
+
+**Measured.** Memory per brick of meshing (19,002 bricks, 1 mm): the grid 10.5 KB, marching cubes 10.5 KB more
+at its peak, the mesh 2.2 KB, `order_mesh` 10.1 KB at its peak, the sigma terms 45 KB at their peak before the
+change; in parts the numpy peak with the join is 6.1 KB a brick of the whole model.
+Graphics card (Radeon 680M, no driver timeout): 300 frames of the simulated piston stack processed twice from
+the same tree, once in one grid and once forced into parts (10,047 blocks, parts of at most 2,048):
+`mesh.ply`, `mesh.stl`, `laser_points.ply` and `trajectory.csv` are the same files byte for byte.
+Tests on the card: test_recon_mesh_parts 19, test_recon_host_growth 3, test_recon_pool_spill 18,
+test_track_recon_tsdf 32, test_recon_pool_growth 12, test_mesh_looks 9, test_recon_opposite_sides 7,
+test_server_mesh_worker 29, test_recon_pool_full 4, test_mesh_extract_order 10, test_app_pipeline 30 passed;
+test_server_session_live_load 24, test_live_depth_ahead 28, test_track_start 12 passed. On the processor:
+test_recon_mesh_parts 19, test_app_pipeline 26, test_mesh_extract_order 10, test_recon_host_growth 3,
+test_recon_pool_spill 15, test_recon_pool_full 4, test_server_mesh_worker 29, test_server_session_live_load 24,
+test_server_error_words 104 passed. (The files other than test_recon_mesh_parts, test_app_pipeline and
+test_mesh_extract_order, and the one-grid against parts run, were made on the version before the last
+correction, four lines in `_mesh_plan` and one in `_marching_cubes`.)
+
+**Review.** An independent review found one fault in the first version (a 1 GB floor refused small models when
+little memory was free; the live scan then logged an error on every frame) and, in the second pass, a range
+where a model that meshed before was refused; both are fixed with guard tests that fail on the versions before.
+
+**Known costs and limits.**
+- On the card each part reads nearly the whole pool again: 12 to 20 GiB for 6 to 10 parts of a full pool
+  (time only; not measured on a real large scan).
+- The table of waiting bricks is copied more often: 34 GiB in total against 20 to reach 300,000 rows.
+- A scan as large as the engine at 1 mm still runs out of memory for waiting bricks (about 500,000 bricks,
+  16 GB): surface is then refused as before, counted and logged. Waiting bricks on disk is the next piece.
+- Not yet run on the two recordings that crashed (they are on the laptop): that run is the proof still owed.
+- Outside this change: the tracking model's mesh, the live preview's worker and `points()` still build one grid.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

@@ -628,6 +628,12 @@ def near_search_wanted(p: "PipelineParams", min_depth_mm: float) -> bool:
     return on and (p.mode == "markerless" or bool(p.integrate_depth))
 
 
+def _open3d_empty(exc: BaseException) -> bool:
+    """Whether ``exc`` is Open3D's refusal of a grid without blocks (it raises where an empty mesh is meant), not a
+    failure (2026-12-21: its "CPU malloc failed" had been taken for an empty model and saved as an empty mesh)."""
+    return "number of keys should > 0" in str(exc)
+
+
 def depth_cache_key(pipe: "FramePipeline", frame: Any, wide: bool = False) -> str:
     """The key a frame's depth is kept under by ``pipe`` now: the frame's index and pictures, the matcher's settings, its
     backend and device, whether it makes a sigma, the rectification (maps) and the stereo calibration. ``wide``: the
@@ -2686,18 +2692,24 @@ class FramePipeline:
         self._probe_left = 0
 
     # ------------------------------------------------------------------ results
-    def mesh(self, ordered: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def mesh(self, ordered: bool = True, empty_on_error: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Marching-cubes mesh of the fused TSDF: ``(V (N,3), F (M,3), N (N,3))``, world frame, mm.
 
         ``ordered`` (default): in one fixed order, the same on every call; False: in Open3D's own order,
-        which changes from call to call, without the sort's cost (a snapshot that is only drawn)."""
+        which changes from call to call, without the sort's cost (a snapshot that is only drawn).
+        ``empty_on_error`` (default, the live snapshots): an error of Open3D's gives an empty mesh, said in the
+        log; False (the mesh a job keeps): only Open3D's refusal of a grid without blocks does, anything else is
+        raised (an empty mesh must not pass for the result of a mesh that could not be made)."""
         self._check_open()
         empty = (np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 3)))
         if self.markerless is None or self.markerless.n_integrated == 0:
             return empty
         try:
             return self.markerless.extract_mesh(ordered=ordered)
-        except RuntimeError as exc:  # Open3D raises instead of returning an empty mesh
+        except (RuntimeError, MemoryError) as exc:  # Open3D raises instead of returning an empty mesh; its lack of
+            # memory is a MemoryError since 2026-12-21 (a RuntimeError before): the live snapshot draws nothing either way
+            if not empty_on_error and not (isinstance(exc, RuntimeError) and _open3d_empty(exc)):
+                raise
             log.warning("mesh extraction failed (%s); returning an empty mesh", exc)
             return empty
 
@@ -2708,7 +2720,7 @@ class FramePipeline:
         self.finish_start()
         self.finish_probation()
         if not self.has_confidence:
-            V, F, N = self.mesh()
+            V, F, N = self.mesh(empty_on_error=False)
             return (V, F, N, None, None) if with_looks else (V, F, N, None)
         self._check_open()
         empty = (np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 3)), np.zeros(0, np.float32))
@@ -2718,7 +2730,9 @@ class FramePipeline:
             return empty
         try:
             return self.markerless.extract_mesh(with_sigma=True, with_looks=with_looks)
-        except RuntimeError as exc:
+        except RuntimeError as exc:  # only Open3D's refusal of a grid without blocks is an empty mesh (see mesh)
+            if not _open3d_empty(exc):
+                raise
             log.warning("mesh extraction failed (%s); returning an empty mesh", exc)
             return empty
 
