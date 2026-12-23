@@ -57,6 +57,34 @@ def test_the_file_reads_back_with_its_cloud(tmp_path):
         assert z["points"].dtype == np.float32 and z["frame"].dtype == np.int32 and z["laser"].dtype == np.uint8
 
 
+def test_each_frame_keeps_where_its_camera_was(tmp_path):
+    """A pose per frame that gave points (one without any takes no number): the file holds the camera's centre in the
+    world, and a file from before it reads as before."""
+    c = LaserCloud()
+    rng = np.random.default_rng(1)
+    for i in range(4):
+        T = np.eye(4)
+        T[:3, 3] = [i, 2 * i, 300 + i]
+        T[1, 1] = T[2, 2] = -1.0
+        c.add_frame({"vertical": rng.normal(0, 5, (50, 3)) if i != 2 else np.zeros((0, 3))}, T, t=float(i))
+    T[:3, 3] = 7.0
+    c.add(rng.normal(0, 5, (50, 3)), T, "vertical", t=4.0)
+    want = np.array([[0, 0, 300], [1, 2, 301], [3, 6, 303], [7, 7, 7]], np.float32)
+    assert np.array_equal(c.frame_eyes(), want) and c.frame_eyes().dtype == np.float32
+    d = _stage(tmp_path, c)
+    got, why = load_laser_lines(d / LASER_LINES, d / "laser_points.ply")
+    assert why == "" and np.array_equal(got["frame_eye"], want) and len(got["frame_time"]) == 4
+    with np.load(d / LASER_LINES) as z:
+        old = {k: z[k] for k in z.files}
+    for change, ok in (({}, True), ({"frame_eye": want[:2]}, False), ({"frame_eye": want.astype(np.float64)}, False)):
+        with open(d / LASER_LINES, "wb") as fh:
+            np.savez(fh, **{k: v for k, v in old.items() if k != "frame_eye"}, **change)
+        got, why = load_laser_lines(d / LASER_LINES, d / "laser_points.ply")
+        assert (got is not None and got["frame_eye"] is None and why == "") if ok else (got is None and "camera" in why)
+    c.clear()
+    assert len(c.frame_eyes()) == 0
+
+
 @pytest.mark.parametrize("damage", ["missing", "garbage", "other_cloud", "no_cloud", "truncated"])
 def test_a_missing_damaged_or_foreign_file_gives_the_step_as_before(tmp_path, damage):
     d = _stage(tmp_path, _cloud())
@@ -129,6 +157,10 @@ def test_make_mesh_writes_both_with_the_frames_own_times(tmp_path):
     assert len(P) == sum(rep["lasers"]["n_points_raw"].values())
     got, _ = load_laser_lines(out / LASER_LINES, out / "laser_points.ply")
     rt = RecordingReader(rec).times()
+    from ohs.server.processing import laser_frame_eyes  # noqa: PLC0415
+
+    # the camera places are the trajectory's at the same times: what a file without them falls back to
+    assert np.allclose(laser_frame_eyes(out, {**got, "frame_eye": None}), got["frame_eye"], atol=1e-3)
     assert np.isin(got["frame_time"], rt[1::2]).all() and np.all(np.diff(got["frame_time"]) > 0)  # its frames' times
     assert np.array_equal(halves, time_halves(got["frame_time"], got["frame_source"])[got["frame"]])
     assert (halves == 0).any() and (halves == 1).any()  # 6 s: two halves

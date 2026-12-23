@@ -235,6 +235,8 @@ class ProcessConfig:
     # after a long loss Make mesh's tracking searches for its place (ohs.track.markerless, "A search after a long loss";
     # ProcessParams.relock_search); off: as before
     relock_search: bool = False
+    # "Refine with lasers" also gives the surface the fine shape of the laser lines (ohs.mesh.laser_shape); off: as before
+    laser_shape: bool = False
 
 
 @dataclass
@@ -858,6 +860,13 @@ _KEY_DOCS = {
     "process.relock_search": (
         "true: when the camera has been lost for a while, Make mesh searches for where it is and carries on from\n"
         "there; false: as before (the default)."
+    ),
+    "process.laser_shape": (
+        "true: Refine with lasers also takes the surface's fine shape from the laser lines, for bare metal that\n"
+        "comes out lumpy: the cameras say where the surface lies, the lines how smooth it is. Only where lines\n"
+        "from different moments of the scan agree, never by more than 0.4 mm, and not at all when the lines of\n"
+        "one half of the scan do not fit the other half's better for it. About 15 to 25 seconds.\n"
+        "false: as before (the default)."
     ),
     "process.sheet_check": (
         "With the check above, each laser's sheet of light is also checked against the scan's own depth\n"

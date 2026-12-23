@@ -13217,6 +13217,61 @@ and at the best fit three quarters of the shared surface still differs by more t
 - Checks that use the laser lines as truth carry this term too: a block's laser points can sit up to about
   0.8 px from where the camera depth of the same frame sits.
 
+## The laser lines shape the surface, the cameras place it (`[process] laser_shape`, off, 2026-12-23)
+
+The owner's scans of bare metal are lumpy: 0.1 to 0.2 mm over 5 to 25 mm. A laser line is steady to about 0.02 mm along
+itself, but where it lies depends on its frame's pose and its laser's sheet. `ohs.mesh.shape_from_lines`, a second step of
+Refine with lasers, takes only each line piece's profile (4 to 25 mm, its own shift and tilt left free) and keeps the
+cameras' place for the surface.
+
+**Piston 161108, held out** (built from every other 3 s, judged on lines of the other seconds; typical / worst tenth, mm):
+
+| lines | over | as made | with the step |
+|---|---|---|---|
+| upright | 6 mm | 0.073 / 0.205 | 0.047 / 0.203 |
+| | 12 mm | 0.115 / 0.274 | 0.068 / 0.288 |
+| | 25 mm | 0.177 / 0.373 | 0.086 / 0.347 |
+| level | 6 mm | 0.083 / 0.354 | 0.045 / 0.326 |
+| | 12 mm | 0.155 / 0.608 | 0.086 / 0.590 |
+| | 25 mm | 0.209 / 0.615 | 0.135 / 0.549 |
+
+The constants were chosen on this scan, so the table is not an independent proof. A whole Make mesh of it on the graphics
+card: the step took 18 s, and one half of the time brought the other half's lines 28 % nearer. Three other real results:
+38 to 48 %. Diameters of 12 mm bands of the piston move by up to 0.17 mm; which is nearer the truth is not known.
+
+**When it acts.** Only when the shape from one half of the time brings the other half's lines nearer. On every simulated
+scene with enough lines it makes them 9 to 27 % worse (the lines are noisier than those surfaces), so those meshes stay
+byte for byte; the simulator therefore does not judge the step where it acts.
+
+**Thin parts.** A line counts only on a face its camera could see. Without that rule (found by the independent review) a
+0.5 mm plate with a 0.25 mm boss, 0.75 mm in truth, fell to 0.54 mm at 0.3 mm of pose error; with it, 0.745 to 0.761 mm in
+all eight cases. `laser_lines.npz` holds where the camera was for each laser frame for this (`frame_eye`).
+
+**Where it does not help.** Where lines of one direction only cross, faint ridges along them stay: on a plate the slope
+across falls from 0.071 to 0.015, along to 0.009. Places where the lines lie 1.2 mm or more off the mesh got rougher in half
+of the stretches judged (which of the two is wrong there is not known); lines more than 1 mm off are therefore not used.
+Passes that lie apart, doubled surfaces and holes are unchanged. A short scan gets nothing.
+
+**Before it may be on by default (independent review, simulated).** The second fit over up to 100 mm, which takes away most of
+the ridges, passes a laser sheet's error on into the curvature: a cylinder of 80 mm seen from one side, both sheets 0.1 mm off,
+reads 0.20 mm wrong in diameter on average with it and 0.08 mm without it; no check in the step sees this. Seen all round, or
+with poses that err at random, it does not happen. A 3 mm pin comes out 0.03 mm thinner on average (0.07 mm at worst).
+
+**Tried on the way and left out (2026-12-22).** Depth filled at half picture size: cover 39 -> 66 % and more frames tracked
+on the piston, but the simulated bracket's largest error rose from 1.2-1.6 to 5.0-5.7 mm and the engine gained nothing. A
+surface from the picture's slopes: worse than the plain mean everywhere. Lasers turned to an X (calculated for the designed
+head at 250 mm, not simulated): uprights at 45 degrees measure depth 0.68 mm per px instead of 0.49, so they stay.
+
+**One fixed correction per laser sheet, from the scan's own line crossings: not built (2026-12-22, seven scans).** Held-out
+crossings of lines more than 1 s apart came closer on all seven (piston 0.77 -> 0.67 and 0.56 -> 0.42 mm, front of the
+engine 0.67 -> 0.37, the slow scan 0.66 -> 0.57), but on several scans the lines then missed the mesh more (the slow scan:
+0.3-0.6 -> 0.7-1.5 mm), the halves of a scan asked for offsets 0.3 to 1.0 mm apart, and with one stored calibration the
+corrected sheets of two scans lay further apart than the uncorrected ones in 13 of 16 comparisons. An offset that varies
+slowly in time did not help either. The level lasers' gap to the uprights follows the place along the line or the depth
+(geometry), not time. Two uprights of the same second lie 0.14 mm apart on the four smaller scans (0.18, 0.28 and 0.72 on the
+engine scans), of different moments 0.37 to 0.94 mm: the camera path is the limit for the lasers too. Uprights alone reach 7
+to 32 % of the mesh's vertices within 1 mm.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

@@ -942,6 +942,87 @@ def refine_points(src_dir: Path) -> tuple[np.ndarray, np.ndarray | None, str]:
     return P, None, why
 
 
+#: "Refine with lasers" with ``[process] laser_shape``: why the surface kept its fine shape
+#: (:func:`ohs.mesh.shape_from_lines`' ``reason``)
+LASER_SHAPE_LEFT = {
+    "no_lines": "too few laser lines lie on it",
+    "no_times": ("this scan's laser lines were not kept one by one with their times, so they can't be checked against each "
+                 "other: make the mesh again"),
+    "few_lines": "too few laser lines from different moments of the scan cross it to check them against each other",
+    "not_nearer": "the laser lines from different moments of the scan show no lumps they agree on",
+    "no_place": "the laser lines from different moments of the scan show no lumps they agree on",
+    "no_eyes": ("where the camera was for each laser line is not known for this scan, so a line on one side of a thin "
+                "part could be taken for the other side: make the mesh again"),
+    "failed": "that step failed, and the log says why",
+}
+
+
+def laser_frame_eyes(src_dir: Path, lines: dict) -> np.ndarray | None:
+    """Where the camera was for each laser frame of ``lines`` (:func:`ohs.track.fusion.load_laser_lines`), (F,3) world
+    mm: the file's own ``frame_eye``, else (a file from before it) the pose at that frame's very time (1 ms) in the
+    stage's ``laser_trajectory.csv`` (frames in turn) or ``trajectory.csv``, NaN for a frame without one. None when that
+    cannot be trusted: a merge (each recording its own clock), no such file, or poses that do not have nearly all points
+    50 to 1000 mm in front of them."""
+    if lines.get("frame_eye") is not None:
+        return lines["frame_eye"]
+    ft, src = lines["frame_time"], lines["frame_source"]
+    path = next((p for p in (src_dir / "laser_trajectory.csv", src_dir / "trajectory.csv") if p.is_file()), None)
+    if ft is None or path is None or not len(ft) or len(np.unique(src)) > 1:
+        return None
+    try:
+        rows = sorted((t, T) for _, t, ok, T in read_trajectory(path) if ok and np.isfinite(T).all())
+    except (OSError, ValueError, KeyError, TypeError):
+        log.warning("%s could not be read for the laser lines' camera places", path, exc_info=True)
+        return None
+    if not rows:
+        return None
+    t, poses = np.array([r[0] for r in rows]), np.stack([r[1] for r in rows])
+    ask = np.where(np.isfinite(ft), ft, -np.inf)
+    j = np.clip(np.searchsorted(t, ask), 1, max(len(t) - 1, 1)) if len(t) > 1 else np.zeros(len(ft), np.int64)
+    if len(t) > 1:
+        j = np.where(np.abs(ask - t[j - 1]) <= np.abs(ask - t[j]), j - 1, j)
+    known = np.abs(ask - t[j]) <= 1e-3
+    fr = lines["frame"]
+    k = np.arange(0, len(fr), max(1, len(fr) // 200_000))
+    T = poses[j[fr[k]]]
+    z = np.einsum("ij,ij->i", T[:, :3, 2], lines["points"][k] - T[:, :3, 3])  # depth in front of that camera
+    if not np.mean(known[fr[k]] & (z > 50.0) & (z < 1000.0)) >= 0.95:
+        return None
+    return np.where(known[:, None], poses[j][:, :3, 3], np.nan).astype(np.float32)
+
+
+def refine_shape(src_dir: Path, V: np.ndarray, F: np.ndarray,
+                 progress: Callable[[float, str], None] | None = None) -> tuple[np.ndarray, dict]:
+    """The second step of "Refine with lasers" (``[process] laser_shape``): the mesh ``(V, F)`` with the fine shape of
+    the stage's laser lines (``laser_lines.npz``, :func:`ohs.mesh.shape_from_lines`): ``(V2, report)``, ``V2`` the same
+    vertices when nothing changed (``report["reason"]`` says why). A failure costs only this step; a cancel comes out."""
+    from ohs.mesh import shape_from_lines
+    from ohs.track.fusion import load_laser_lines
+
+    lines, why = load_laser_lines(src_dir / LASER_LINES, src_dir / "laser_points.ply")
+    if lines is None or lines["frame_time"] is None:
+        log.info("%s: no fine shape from the laser lines (%s)", src_dir, why or "no frame times")
+        return V, {"changed": False, "reason": "no_times"}
+    try:
+        V2, _, rep = shape_from_lines(V, F, lines["points"], lines["frame"], lines["laser"], lines["frame_time"],
+                                      lines["frame_source"], frame_eye=laser_frame_eyes(src_dir, lines), progress=progress)
+    except (JobCancelled, InterruptedError):
+        raise
+    except Exception:  # noqa: BLE001 - the pull onto the lasers before it stays
+        log.exception("%s: the fine shape from the laser lines failed", src_dir)
+        return V, {"changed": False, "reason": "failed"}
+    return (V2 if rep["changed"] else V), rep
+
+
+def refine_shape_words(rep: dict) -> str:
+    """What "Refine with lasers" says about its second step (:func:`refine_shape`' report), without a full stop."""
+    if not rep.get("changed"):
+        return "The surface kept its fine shape: " + LASER_SHAPE_LEFT.get(str(rep.get("reason")), LASER_SHAPE_LEFT["no_place"])
+    return (f"The laser lines gave {100.0 * rep['moved_share']:.0f} % of the surface its fine shape, moving it by up to "
+            f"{rep['moved']['p95']:.2f} mm (95 %); checked on laser lines it was not made from, lumps fell by "
+            f"{100.0 * rep['nearer']:.0f} %")
+
+
 def save_refined_mesh(path: Path, V: np.ndarray, F: np.ndarray, S: np.ndarray | None, L: np.ndarray | None) -> None:
     """A refinement's mesh (``mesh.ply``): the vertices moved, each keeping its sigma and its count of looks."""
     from ohs.mesh import vertex_normals
@@ -2961,8 +3042,10 @@ class ProcessManager:
 
     def _do_refine(self, ctx: Any, sp: ScanProcess, prog: _Prog) -> str:
         """"Refine with lasers": pull the base stage's mesh onto its laser cloud
-        (:func:`ohs.mesh.anchor_to_points`). Returns the summary; ``skipped`` (base and edits
-        unchanged) when the scan has no laser points or the mesh already agrees with them."""
+        (:func:`ohs.mesh.anchor_to_points`), then with ``[process] laser_shape`` give it the lines' fine
+        shape (:func:`refine_shape`). Returns the summary; ``skipped`` (base and edits
+        unchanged) when the scan has no laser points or the mesh already agrees with them (and, with the
+        setting, the lines changed nothing of its shape either)."""
         from ohs.mesh import anchor_to_points
 
         before = self._stage_start(sp, "refine", ctx.job.id)
@@ -2986,9 +3069,19 @@ class ProcessManager:
                                 moved_pct=0.0, moved_mm=None, residual_before_mm=None, residual_after_mm=None)
                 return msg
             V, F, S, L = _read_stage_mesh(src_dir / "mesh.ply", with_looks=True)
-            V2, _, rep = anchor_to_points(V, F, P, progress=lambda f, m: prog(0.05 + 0.85 * f, f"Refining: {m}"),
+            with_shape = bool(getattr(self.st.cfg.process, "laser_shape", False))
+            span = 0.4 if with_shape else 0.85
+            V2, _, rep = anchor_to_points(V, F, P, progress=lambda f, m: prog(0.05 + span * f, f"Refining: {m}"),
                                           halves=halves)
             ctx.check()
+            pulled = refine_changes(rep)
+            shape: dict | None = None  # the second step's report, with the setting only
+            if with_shape:
+                V2, shape = refine_shape(src_dir, V2 if pulled else V, F,
+                                         lambda f, m: prog(0.45 + 0.45 * f, f"Refining: {m}"))
+                ctx.check()
+            shaped = bool(shape and shape["changed"])
+            also = f". {refine_shape_words(shape)}" if shape else ""
             if (rep.get("held_back") or {}).get("checked") is False:
                 log.info("scan %s/%s: Refine with lasers: no place was seen by both halves of the laser frames, so "
                          "nothing could be checked: the step as before", sp.pid, sp.sid)
@@ -2998,13 +3091,13 @@ class ProcessManager:
                       "residual_before_mm": r0, "residual_after_mm": r1}
             fields["held_back_pct"] = round(100.0 * refine_held_share(rep), 1)
             whole, parts = refine_held_words(rep)
-            if not refine_changes(rep) and whole and rep["used"] >= MIN_LASER_POINTS:
-                self._stage_end(sp, "refine", state="skipped", summary=whole, **fields)
-                return whole
-            if not refine_changes(rep):
+            if not pulled and not shaped and whole and rep["used"] >= MIN_LASER_POINTS:
+                self._stage_end(sp, "refine", state="skipped", summary=whole + also, **fields)
+                return whole + also
+            if not pulled and not shaped:
                 msg = (f"The mesh already agrees with the laser lines ({(r0 or 0.0):.2f} mm median difference over "
                        f"{rep['used']:,} points), so nothing was changed" if rep["used"] >= MIN_LASER_POINTS else
-                       "Too few laser points lie on the mesh to refine it, so it was left as it is")
+                       "Too few laser points lie on the mesh to refine it, so it was left as it is") + also
                 self._stage_end(sp, "refine", state="skipped", summary=msg, **fields)
                 return msg
             prog(0.92, "Saving the mesh", force=True)
@@ -3020,6 +3113,8 @@ class ProcessManager:
                 if (src_dir / "report.json").is_file():
                     report = json.loads((src_dir / "report.json").read_text(encoding="utf-8"))
                 report["refine"] = {**rep, "source": src}
+                if shape is not None:
+                    report["refine"]["laser_shape"] = shape
                 (tmp / "report.json").write_text(json.dumps(jsonable(report), indent=1), encoding="utf-8")
                 # on the scan itself, a cancel from here on is too late (the job ends done); in a run beside the
                 # result (Make mesh) the run's own point of no return comes later
@@ -3031,10 +3126,17 @@ class ProcessManager:
             finally:
                 _rmtree(tmp)
             self._new_base(sp, "refine", sp.dir / "refine", report, quality)
-            summary = (f"Pulled {fields['moved_pct']:g} % of the surface onto {rep['used']:,} laser points, by up to "
-                       f"{rep['moved']['p95']:.2f} mm (95 %); the median difference fell from {r0:.2f} to {r1:.2f} mm")
-            for part in parts:
-                summary += "; " + part
+            if pulled:
+                summary = (f"Pulled {fields['moved_pct']:g} % of the surface onto {rep['used']:,} laser points, by up to "
+                           f"{rep['moved']['p95']:.2f} mm (95 %); the median difference fell from {r0:.2f} to {r1:.2f} mm")
+                for part in parts:
+                    summary += "; " + part
+            else:  # only its fine shape changed
+                summary = ("The laser lines disagree with each other about where the surface lies, so it was not moved "
+                           "onto them" if whole and rep["used"] >= MIN_LASER_POINTS else
+                           "The surface already lies where the laser lines are" if rep["used"] >= MIN_LASER_POINTS else
+                           "Too few laser points lie on the surface to say where it lies, so it was not moved onto them")
+            summary += also
             self._stage_end(sp, "refine", state="done", summary=summary, job_id=ctx.job.id, **fields)
             return summary
         except (JobCancelled, InterruptedError):
