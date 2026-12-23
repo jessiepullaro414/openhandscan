@@ -240,21 +240,28 @@ def one_way(f, rng, half=40.0, passes=6):
     return np.concatenate(P).astype(np.float32), np.concatenate(fr).astype(np.int32), np.zeros(sum(map(len, fr)), np.uint8), np.arange(i) / 30.0
 
 
-def test_lines_of_one_direction_leave_no_stripes_along_them():
-    """No line crosses them, so nothing says how high each lies beside its neighbour: taken from the lumps under each
-    short piece alone, that is another height each, and the plate gets ridges along the lines."""
+def test_lines_of_one_direction_smooth_the_plate_both_ways():
+    """No line crosses them, so nothing says how high each lies beside its neighbour: the ridges that leaves are far
+    smaller than the lumps were."""
     V, F, _ = sheet(flat, half=60.0)
-    a = one_way(flat, np.random.default_rng(1), half=60.0)
-    V2, _, rep = shape(V, F, *a)
-    V3, _, _ = shape(V, F, *a, params=M.LaserShapeParams(long_mm=0.0))
+    V2, _, rep = shape(V, F, *one_way(flat, np.random.default_rng(1), half=60.0))
     k = np.abs(V[F].mean(axis=1)[:, :2]).max(axis=1) < 48
 
     def slopes(X):  # across and along the lines
         n = np.cross(X[F[k, 1]] - X[F[k, 0]], X[F[k, 2]] - X[F[k, 0]])
         return rms(n[:, 0] / n[:, 2]), rms(n[:, 1] / n[:, 2])
 
-    (x0, y0), (x2, y2), (x3, y3) = slopes(V), slopes(V2), slopes(V3)
-    assert rep["changed"] and y2 < 0.2 * y0 and x2 < 0.27 * x0 and x2 < 0.8 * x3 and y2 < 1.05 * y3, (x0, y0, x2, y2, x3, y3)
+    (x0, y0), (x2, y2) = slopes(V), slopes(V2)
+    assert rep["changed"] and y2 < 0.2 * y0 and x2 < 0.4 * x0, (x0, y0, x2, y2)
+
+
+def test_camera_places_that_do_not_fit_the_lines_are_refused():
+    """Every camera on the far side of the plate (another scan's, a mirrored file): the lines cannot be these."""
+    V, F, n = plate(flat)
+    P, fr, la, ft = sweep(lambda u, v: (np.stack([u, v, np.full(len(u), 0.25)], axis=1), np.tile([0.0, 0.0, 1.0], (len(u), 1))),
+                          160, np.random.default_rng(11), shift=0.05, tilt=0.001)
+    V2, _, rep = shape(V, F, P, fr, la, ft, eye=np.tile([0.0, 0.0, -300.0], (160, 1)))
+    assert np.array_equal(V2, V) and rep["reason"] == "no_eyes" and rep["far_side_share"] > 0.9, rep
 
 
 def test_a_groove_along_the_only_lines_stays():
@@ -304,11 +311,12 @@ def test_a_side_where_the_two_halves_of_the_time_disagree_stays_while_the_rest_i
 
 def test_no_vertex_moves_farther_than_the_cap():
     V, F, _ = sheet(flat, size=0.05)
-    V[:, 2] += bump(V[:, 0], V[:, 1], (0, 0), 0.45)
+    V[:, 2] += bump(V[:, 0], V[:, 1], (0, 0), 0.8)
     a = sweep(height_field(flat), 160, np.random.default_rng(1), shift=0.05)
+    assert shape(V, F, *a, params=M.LaserShapeParams(most_mm=10.0))[1].max() > 0.5  # what the lines ask for
     far = shape(V, F, *a)[1].max()
     V2, moved, rep = shape(V, F, *a, params=M.LaserShapeParams(most_mm=0.2))
-    assert rep["changed"] and 0.3 < far <= 0.4 + 1e-9 and 0.19 < moved.max() <= 0.2 + 1e-9 and rep["moved"]["max"] == 0.2, (far, rep)
+    assert rep["changed"] and 0.39 < far <= 0.4 + 1e-9 and 0.19 < moved.max() <= 0.2 + 1e-9 and rep["moved"]["max"] == 0.2, (far, rep)
     assert np.linalg.norm(V2 - V, axis=1).max() <= 0.2 + 1e-9
 
 
@@ -536,7 +544,7 @@ def test_refine_with_lasers_takes_the_shape_only_with_the_setting(tmp_path, monk
     from recordings import scan_recording
     from test_server_process_studio import add_scan, base_url, get, post, run_job
 
-    assert Config().process.laser_shape is False
+    assert Config().process.laser_shape is True  # on since 2026-12-23
     rec = scan_recording(tmp_path / "rec", n_frames=10, image_size=(640, 400), seed=3, depth_every=0)
     cfg = Config()
     cfg.paths.calibration = str(tmp_path / "no-calibration.json")

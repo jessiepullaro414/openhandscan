@@ -28,10 +28,6 @@ the pose or the sheet cannot make a lump. Where the surface lies stays the camer
    mesh along them (rms over ``judge_mm``, each stretch's own shift and tilt removed) must fall both ways, by
    ``nearer`` on average. Otherwise nothing is changed and the report says why: on a surface that is already good the
    lines' own noise is larger than its lumps. The result is then made from all the lines.
-   A profile says nothing about how high its line lies, so where lines of one direction only cross, each piece keeps
-   the mean of the mesh's lumps under it, another one than its neighbour's: faint stripes along the lines. So the fit
-   is made a second time with pieces of up to ``long_mm``, whose means hold more lumps and sit better against each
-   other, and each short piece takes its height and tilt, and only these, from that one.
 6. **Smoothing, judged by the lines.** The shaped surface keeps the mesh's own fine noise. It is smoothed
    (:func:`ohs.mesh.smooth`, bilateral, edges kept), but each vertex keeps only the share of its smoothing step that the
    lines around it (``smooth_check_mm``) ask for too: the lines had no part in the smoothing, so a rim, a groove or a
@@ -40,7 +36,10 @@ the pose or the sheet cannot make a lump. Where the surface lies stays the camer
 A vertex no line shaped is not moved at all, and none by more than ``most_mm``. Faces and vertex order stay; each vertex keeps its sigma.
 
 What it cannot see: lumps longer than about ``max_mm`` (a piece's shift and tilt take them up), and an error all lines
-of a place share in shape, e.g. a reflection that stands still.
+of a place share in shape, e.g. a reflection that stands still. Nor how high a line lies beside its neighbour: where
+lines of one direction only cross, each piece keeps the mean of the mesh's lumps under it, and faint ridges along the
+lines stay. (Heights and tilts from pieces of 100 mm took most of them away on a simulated plate, but changed nothing on
+real scans and passed a laser sheet's error on into the curvature: left out, ``VALIDATION.md``.)
 """
 from __future__ import annotations
 
@@ -63,7 +62,6 @@ Progress = Callable[[float, str], None]
 class LaserShapeParams:
     min_mm: float = 4.0  # shorter pieces of a line say too little once their shift and tilt are free
     max_mm: float = 25.0  # longer pieces are cut: a pose error bends nothing over this length
-    long_mm: float = 100.0  # pieces of the second fit, for how neighbouring lines sit against each other (0 = none)
     gap_mm: float = 1.2  # a line is cut where neighbouring points are farther apart ...
     jump_mm: float = 0.6  # ... or where their distance to the mesh jumps by more
     reach_mm: float = 1.0  # points farther from the mesh are not on this surface
@@ -85,6 +83,7 @@ class LaserShapeParams:
 
 
 _CHUNK = 500_000  # points at a time
+_WRONG_EYES = 0.5  # share of points on faces their camera could not see: more, and the places are not the lines' own
 _RINGS = 4  # faces around the shaped part that its smoothing sees
 #: the mean weight of a vertex's points, where they start to count as lying at it and where they do in full (0.5 where
 #: lines cross its faces evenly)
@@ -214,8 +213,10 @@ class _Lines:
         n = len(y)
         self.A = csr_matrix((W.reshape(-1), corner.reshape(-1), np.arange(0, 3 * n + 1, 3, dtype=np.int32)), shape=(n, nv))
         self.At = self.A.T
-        self.y, self.nv = y, nv
-        self.cut(piece, along)
+        self.y, self.a, self.nv = y, along, nv
+        _, s = np.unique(piece, return_inverse=True)
+        self.s = s.reshape(-1).astype(np.int32)
+        self.k = int(self.s.max()) + 1 if n else 0
         self.own = np.zeros(n, np.float32)  # each piece's shift and tilt, at its points
         self.weight = self.At @ np.ones(n, np.float32)  # laser points per vertex
         # ... and those that lie at the vertex: when the points on its faces are all near the other corners (their mean
@@ -224,17 +225,6 @@ class _Lines:
         B.data **= 2
         mean = np.divide(B.T @ np.ones(n, np.float32), self.weight, out=np.zeros(nv, np.float32), where=self.weight > 1e-6)
         self.at = self.weight * _smoothstep((mean - _AT[0]) / (_AT[1] - _AT[0])).astype(np.float32)
-
-    def cut(self, piece: np.ndarray, along: np.ndarray) -> None:
-        """The pieces with a shift and a tilt of their own."""
-        _, s = np.unique(piece, return_inverse=True)
-        self.s, self.a = s.reshape(-1).astype(np.int32), along
-        self.k = int(self.s.max()) + 1 if len(self.s) else 0
-
-    def unseen(self, x: np.ndarray) -> np.ndarray:
-        """Of the offsets ``x`` (N,), what the pieces cannot see: their shifts and tilts of it, meant per vertex."""
-        own = self._shift_and_tilt(self.A @ x, np.ones(len(self.y), np.float32))
-        return np.divide(self.At @ own, self.weight, out=np.zeros(self.nv, np.float32), where=self.weight > 1e-6)
 
     def _shift_and_tilt(self, e: np.ndarray, w: np.ndarray) -> np.ndarray:
         s, k = self.s, self.k
@@ -287,17 +277,6 @@ def _walk(v0: np.ndarray, v1: np.ndarray, n: int, h: float) -> Callable[[np.ndar
         return x
 
     return blur
-
-
-def _long_pieces(run: np.ndarray, s: np.ndarray, long_mm: float) -> tuple[np.ndarray, np.ndarray]:
-    """The runs cut into equal pieces of up to ``long_mm`` (``run`` 0..k-1, ``s`` the place on it, mm): each point's
-    piece and its place along it, -0.5..0.5."""
-    length = np.zeros(int(run.max()) + 1, np.float32)
-    np.maximum.at(length, run, s)
-    m = np.maximum(1, np.ceil(length / long_mm)).astype(np.int64)
-    span = np.maximum(length / m, 1e-6)[run]
-    u = np.minimum((s / span).astype(np.int64), m[run] - 1)
-    return np.r_[0, np.cumsum(m)[:-1]][run] + u, (s / span - u - 0.5).astype(np.float32)
 
 
 class _Stretches:
@@ -363,7 +342,7 @@ def shape_from_lines(V: np.ndarray, F: np.ndarray, P: np.ndarray, frame: np.ndar
     was (mm, the mesh's frame): without it nothing is done, and points of a frame with a NaN there do not count.
 
     Returns ``(V2, moved, report)``: the vertices (same order), how far each moved (mm) and what happened: ``changed``;
-    ``reason`` when nothing was (``"no_eyes"``: no ``frame_eye``, ``"no_lines"``: no piece of a line long enough on the surface, ``"no_times"``,
+    ``reason`` when nothing was (``"no_eyes"``: no ``frame_eye``, or one that does not fit the lines, ``"no_lines"``: no piece of a line long enough on the surface, ``"no_times"``,
     ``"few_lines"``: too few in one half of the time to check, ``"not_nearer"``: one half's shape did not bring the other
     half's lines nearer, ``"no_place"``: nowhere did both ask for the same); ``points``, ``pieces``; ``far_side_share`` (of the points within
     reach, those whose closest face looks away from their camera) and ``left_out_share`` (those of them that found no
@@ -420,6 +399,8 @@ def shape_from_lines(V: np.ndarray, F: np.ndarray, P: np.ndarray, frame: np.ndar
     on = np.flatnonzero(ok)
     if len(on) + lost:
         report.update(far_side_share=_round(away / (len(on) + lost)), left_out_share=_round(lost / (len(on) + lost)))
+    if away > _WRONG_EYES * (len(on) + lost):  # most lines would have been seen through the part: not these cameras' places
+        return left("no_eyes")
     if not len(on):
         return left("no_lines")
     say(0.15, "finding the pieces of the laser lines")
@@ -442,19 +423,11 @@ def shape_from_lines(V: np.ndarray, F: np.ndarray, P: np.ndarray, frame: np.ndar
     h = max(float(np.median(np.linalg.norm(rows(V, v0) - rows(V, v1), axis=1))), 1e-3)
     blur = _walk(v0, v1, nv, h)
 
-    def fit(k, a: float, b: float, long_mm: float = 0.0) -> tuple[_Lines, np.ndarray, np.ndarray, np.ndarray]:
+    def fit(k, a: float, b: float) -> tuple[_Lines, np.ndarray, np.ndarray, np.ndarray]:
         """The lines, their offsets, the same with the vertices few points lie at taking their neighbours' into account,
         and how well the lines cover each vertex."""
         L = _Lines(corner[k], W[k], y[k], piece[k], along[k], nv)
-        far, b1 = None, a
-        if long_mm > p.max_mm:
-            b1 = 0.5 * (a + b)
-            L.cut(*_long_pieces(run[k], s[k], long_mm))
-            far = L.fit(p, lambda f: say(a + (b1 - a) * f, "taking the surface's shape from the laser lines"))
-            L.cut(piece[k], along[k])
-        x = L.fit(p, lambda f: say(b1 + (b - b1) * f, "taking the surface's shape from the laser lines"))
-        if far is not None:
-            x = x + L.unseen(far - x)
+        x = L.fit(p, lambda f: say(a + (b - a) * f, "taking the surface's shape from the laser lines"))
         cover = blur(np.minimum(L.at, 1.0), 1.0)
         near = blur(x * L.at, p.fill_mm) / np.maximum(blur(L.at, p.fill_mm), 1e-6)
         even = (x * L.at + near * p.fill) / (L.at + np.float32(p.fill))
@@ -488,7 +461,7 @@ def shape_from_lines(V: np.ndarray, F: np.ndarray, P: np.ndarray, frame: np.ndar
         return left("not_nearer")
 
     # 4. the shape from all lines, and where it counts
-    L, x, even, cover = fit(slice(None), 0.52, 0.72, p.long_mm)
+    L, x, even, cover = fit(slice(None), 0.52, 0.72)
     say(0.72, "checking the laser lines against each other")
     seen = (L.weight > 1.0).astype(np.float32)
     apart = np.divide(L.spread(x), L.weight, out=np.zeros(nv, np.float32), where=seen > 0)

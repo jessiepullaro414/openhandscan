@@ -1526,6 +1526,7 @@ def _app_spacetime(rec: Path, base: Path, st: Path, params: dict, info: dict) ->
 def _app_refine(src: Path, st: Path, info: dict) -> Path:
     """Refine with lasers as ``ProcessManager._do_refine`` runs it on the base stage's mesh; returns the stage folder
     of the base mesh after it."""
+    from ohs.app.config import Config
     from ohs.mesh import anchor_to_points
     from ohs.server import processing as SP
     from ohs.server.protocol import jsonable
@@ -1548,7 +1549,11 @@ def _app_refine(src: Path, st: Path, info: dict) -> Path:
         r.update(held_back=rep.get("held_back"), used=rep["used"], outliers=rep["outliers"], moved_pct=round(100.0 * rep["moved_share"], 1),
                  moved_mm_p95=rep["moved"]["p95"], residual_before_mm=rep["residual_before"]["median"],
                  residual_after_mm=rep["residual_after"]["median"])
-        if not SP.refine_changes(rep):
+        pulled, shape = SP.refine_changes(rep), {"changed": False}
+        if Config().process.laser_shape:  # the stage's second step
+            V2, shape = SP.refine_shape(src, V2 if pulled else V, F)
+            r["laser_shape"] = {k: shape.get(k) for k in ("changed", "reason", "check", "nearer", "moved_share")}
+        if not pulled and not shape["changed"]:
             r["why"] = "the mesh already agrees with the laser lines" if rep["used"] >= SP.MIN_LASER_POINTS else "too few points"
             return src
         out = st / "refine"
@@ -1559,7 +1564,7 @@ def _app_refine(src: Path, st: Path, info: dict) -> Path:
             if (src / name).is_file():
                 shutil.copy2(src / name, out / name)
         report = json.loads((src / "report.json").read_text(encoding="utf-8")) if (src / "report.json").is_file() else {}
-        report["refine"] = {**rep, "source": src.name}
+        report["refine"] = {**rep, "source": src.name, **({"laser_shape": shape} if "reason" in shape else {})}
         (out / "report.json").write_text(json.dumps(jsonable(report), indent=1), encoding="utf-8")
         r["acted"] = True
         return out

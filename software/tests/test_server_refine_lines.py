@@ -28,6 +28,7 @@ def test_refine_with_lasers_checks_by_halves_and_says_so(tmp_path):
     rec = scan_recording(tmp_path / "rec", n_frames=24, fps=4.0, image_size=(640, 400), realistic=True, seed=4,
                          depth_every=0)  # 6 s: two blocks of time
     cfg = Config()
+    cfg.process.laser_shape = False  # the first step alone; the second has test_mesh_laser_shape.py
     cfg.paths.calibration = str(tmp_path / "no-calibration.json")
     app = create_app(cfg, projects_dir=tmp_path / "projects", demo_dir=tmp_path / "demo", static_dir=tmp_path / "static",
                      data_dir=tmp_path / "data", config_path=tmp_path / "config.toml")

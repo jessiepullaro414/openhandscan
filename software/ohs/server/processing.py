@@ -3069,7 +3069,7 @@ class ProcessManager:
                                 moved_pct=0.0, moved_mm=None, residual_before_mm=None, residual_after_mm=None)
                 return msg
             V, F, S, L = _read_stage_mesh(src_dir / "mesh.ply", with_looks=True)
-            with_shape = bool(getattr(self.st.cfg.process, "laser_shape", False))
+            with_shape = bool(getattr(self.st.cfg.process, "laser_shape", True))
             span = 0.4 if with_shape else 0.85
             V2, _, rep = anchor_to_points(V, F, P, progress=lambda f, m: prog(0.05 + span * f, f"Refining: {m}"),
                                           halves=halves)

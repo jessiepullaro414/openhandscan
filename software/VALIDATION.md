@@ -13217,7 +13217,7 @@ and at the best fit three quarters of the shared surface still differs by more t
 - Checks that use the laser lines as truth carry this term too: a block's laser points can sit up to about
   0.8 px from where the camera depth of the same frame sits.
 
-## The laser lines shape the surface, the cameras place it (`[process] laser_shape`, off, 2026-12-23)
+## The laser lines shape the surface, the cameras place it (`[process] laser_shape`, on, 2026-12-23)
 
 The owner's scans of bare metal are lumpy: 0.1 to 0.2 mm over 5 to 25 mm. A laser line is steady to about 0.02 mm along
 itself, but where it lies depends on its frame's pose and its laser's sheet. `ohs.mesh.shape_from_lines`, a second step of
@@ -13252,10 +13252,21 @@ across falls from 0.071 to 0.015, along to 0.009. Places where the lines lie 1.2
 of the stretches judged (which of the two is wrong there is not known); lines more than 1 mm off are therefore not used.
 Passes that lie apart, doubled surfaces and holes are unchanged. A short scan gets nothing.
 
-**Before it may be on by default (independent review, simulated).** The second fit over up to 100 mm, which takes away most of
-the ridges, passes a laser sheet's error on into the curvature: a cylinder of 80 mm seen from one side, both sheets 0.1 mm off,
-reads 0.20 mm wrong in diameter on average with it and 0.08 mm without it; no check in the step sees this. Seen all round, or
-with poses that err at random, it does not happen. A 3 mm pin comes out 0.03 mm thinner on average (0.07 mm at worst).
+**On the engine, and on by default.** The three engine scans on the NVIDIA laptop, on laser lines the shape was not made from:
+lumps fell by 41 % (the slow scan), 34 % (front) and 34 % (whole engine). Upright lines, typical over 6 / 12 / 25 mm: 0.066 /
+0.107 / 0.151 -> 0.039 / 0.061 / 0.084 mm, 0.054 / 0.084 / 0.112 -> 0.032 / 0.050 / 0.066, 0.079 / 0.124 / 0.178 -> 0.055 /
+0.086 / 0.128. Of 995 places of 20 mm, 50 got rougher, 2 of them by more than 0.02 mm. It does not mend sizes: the water pump
+pulley's middle step (72.37 mm by calipers) reads 71.55, 71.04 and 72.38 mm, 0.01, 0.02 and 0.11 mm from before.
+
+The first version (ffb969f; the numbers above are its) fitted a second time with pieces up to 100 mm to take the ridges away.
+Left out again: it passed a laser sheet's error on into the curvature (80 mm cylinder seen from one side, both sheets 0.1 mm off:
+0.20 mm wrong in diameter on average, 0.08 without it), no check saw this, and on the engine it changed the pulley by 0.01 mm and
+the stripes on a flat disc hardly (slope across / along 1.16 against 1.18; 1.07 before the step). Without it the piston reads
+0.046 / 0.065 / 0.081 upright and 0.045 / 0.082 / 0.137 level (worst tenth upright over 25 mm 0.388, against 0.373 before the
+step), its bands move by up to 0.15 mm, the simulated scenes stay byte for byte and the thin plate keeps 0.727 to 0.753 mm of its
+0.75. A 3 mm pin errs by 0.063 mm on average (0.077 before the step). Camera places that put more than half of the points on
+faces they could not see are refused. Not checked: a real part under 1 mm thick.
+
 
 **Tried on the way and left out (2026-12-22).** Depth filled at half picture size: cover 39 -> 66 % and more frames tracked
 on the piston, but the simulated bracket's largest error rose from 1.2-1.6 to 5.0-5.7 mm and the engine gained nothing. A
