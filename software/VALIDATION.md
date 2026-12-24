@@ -13283,6 +13283,51 @@ slowly in time did not help either. The level lasers' gap to the uprights follow
 engine scans), of different moments 0.37 to 0.94 mm: the camera path is the limit for the lasers too. Uprights alone reach 7
 to 32 % of the mesh's vertices within 1 mm.
 
+## The camera path from tracking, depth and laser lines together (`ohs/track/joint_align.py`, not used by Make mesh yet, 2026-12-23)
+
+**Why.** Straighten lines up a scan's passes from depth alone, one frame against another. On bare metal that hardly works: of
+the 48 places it tried on the slow engine scan, 44 had too little depth in one of the two frames. The laser lines of different
+passes then lie 0.7 mm apart there, while two upright lines of the same second agree to 0.2 to 0.3 mm.
+
+**Tried first: more depth on each side.** Up to four frames before and after each keyframe, 72 places, a third of them for moments
+more than 30 s apart (`stretch_params`). Median distance of the laser lines of different passes, which take no part: slow engine
+scan 0.73 -> 0.39 mm, front 0.72 -> 0.48, whole engine 0.87 -> 0.57, scan 102258 0.80 -> 0.71; but 161108 0.67 -> 0.78 and 234955
+0.56 -> 0.65, and single moments got worse (whole engine: 1.75 -> 3.37 over 30 s). Not usable alone. Letting the laser lines choose
+between the two finished paths (`path_choice.py`) refused it on all three engine scans for such moments. 12 s pieces of the slow scan
+fitted to each other: 0.45 mm.
+
+**The joint solve.** One small motion every 0.5 s; tracking, the depth's places of both ways and the laser points of different
+moments fit it together. Each laser sheet's plane has an unknown small shift and tilt: without it a sheet 0.3 deg / 0.5 mm off
+bends a true path by 0.36 mm, with it by 0.04. **Held out:** it is fitted on every other 2 s of laser points and judged on the
+rest, both ways round; the gain must hold in each, no moment may be worse, and the depth pictures must not speak against the
+finished path. Weights set on 102258, 161108 and 191005, then frozen.
+
+Distance between the laser lines of different moments on points the fit did not see (mm, today -> joint; processor):
+
+| scan | unseen points | answer |
+|---|---|---|
+| 102258 | 1.06 -> 0.72 | today's: the depth pictures speak against it (5 of 28 pairs) |
+| 161108 | 0.67 -> 0.46 | joint |
+| 191005 | 2.00 -> 1.43 | today's: two moments worse |
+| 234955 (held back) | 0.66 -> 0.49 | joint |
+| 160348 (held back) | 0.61 -> 0.57 | today's: too small a gain |
+| 190551 (held back) | 1.52 -> 1.43 | today's: one moment worse in one half |
+
+Simulated, against the truth after a best rigid fit (median / 90th percentile, mm). Plate with holes, drift added, 21 runs: today
+1.04 / 1.96, joint 0.41 / 0.69. Other scenes with drift 0.35 / 0.62 -> 0.32 / 0.57; without drift 0.45 / 0.87 -> 0.43 / 0.82. The
+check took the joint path in 4 of 85 runs, all of them plates with holes, each less than 0.6 of today's error (0.84 -> 0.35, 0.70 -> 0.26,
+0.44 -> 0.24, 0.70 -> 0.26). In 2 runs the joint path was worse than today's (0.32 -> 0.41, 0.86 -> 0.96); both were refused.
+
+**What the check went through.** Its first form (each half by itself) took 1 of the 6 scans. Pooling both halves was written down
+before it was run. An independent review then showed that a moment thrown 15 mm away was counted as "no data" and let through:
+now it counts as worse, and each half has a limit of its own. The scan's first and last 2 s, which one half can only guess, make no
+pairs. The last two changes were made with these six scans known; the three engine scans have not been judged with any of it.
+
+**Not known yet:** the engine scans, a mesh made with such a path, caliper sizes, the graphics card, frames in turn. A moment of
+under about 2 s that is thrown away inside a 15 s block can pass the laser check (a block may lose 15 % of its partners). The lasers do
+not see a slide along a plate; only the depth and the tracking hold it. The sheet planes the solve finds are not a calibration (one came out
+2.7 deg off). Try a scan with `python tools/joint_path.py SCAN_DIR OUT_DIR`.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

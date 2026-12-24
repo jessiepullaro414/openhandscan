@@ -128,6 +128,17 @@ Method
    ``reason``, ``used``, ``left_out``, ``holdout``, ``moved_mm``, ``end_moved_mm``, ``frames_one``, ``frames_two``,
    ``verdict``: its own sentence, ...). Its time is ``timings_s["tags"]``.
 
+Stretches (off by default: ``stretch_side`` 0, ``far_share`` 0)
+--------------------------------------------------------------
+On bare metal a single frame has little depth, so most candidates of a real scan are never compared (on an engine 44 of
+48 had too little depth in one frame). :func:`stretch_params` sets a second way: each side of a comparison is the keyframe
+with up to ``stretch_side`` tracked frames before and after it (:func:`stretch_rows`: within ``stretch_max_s``,
+``stretch_max_mm`` and ``stretch_max_deg`` of it, never across a lost frame or a jump), carried into its frame by the
+tracked poses, only points facing its camera (:class:`StretchClouds`); and ``far_share`` of a longer candidate list is
+kept for pairs more than ``far_s`` apart. On six real scans it lined up the passes better on some and worse on others
+(the laser lines, which take no part here, say which): it is meant as the start of the joint solve with the laser lines
+(:mod:`ohs.track.joint_align`), not to be used alone. The depth check and the laser crossings keep single frames.
+
 Frames and units
 ----------------
 Poses are ``T_wc`` (frame C -> world, mm), as in ``trajectory.csv``; the world is whatever the
@@ -149,7 +160,8 @@ differ from the input: the poses changed, by the loops or the tags), ``reason`` 
 ``tags["reason"]``, step 8), ``candidates`` (per candidate: frames,
 accepted, why not, ``large`` (checked against the large-drift bounds), ``via`` (``tracked`` or
 ``global``: where ICP started), fitness, overlap, RMS, how far ICP moved, measurable directions
-``dof``, kept by the graph), ``drift_scale`` (step 4, large drift), ``residual_mm`` (loops
+``dof``, kept by the graph, seconds apart ``apart_s``, and per side the cloud's ``points``, the frames it was made of
+``from_frames`` and which side was ``short`` of ``min_cloud_points``: first, second, both or None), ``drift_scale`` (step 4, large drift), ``residual_mm`` (loops
 before / after, largest odometry chi-square), ``depth_check`` (step 7b's numbers, only when it ran),
 ``timings_s``, ``compute`` (where the depth ran) and, when the recording has true poses, ``ground_truth``:
 ``before`` / ``after`` (:func:`ohs.app.process.trajectory_errors` summaries, aligned at the first
@@ -195,6 +207,7 @@ import csv
 import logging
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -208,6 +221,9 @@ __all__ = [
     "TrajectoryRow",
     "LoopCheck",
     "KeyframeClouds",
+    "StretchClouds",
+    "stretch_params",
+    "stretch_rows",
     "straighten_trajectory",
     "read_trajectory",
     "write_trajectory",
@@ -252,6 +268,16 @@ class StraightenParams:
     coarse_voxel_mm: float = 4.0
     filter_px: float | None = None  # tracking_depth sigma; None: the pipeline's default for the resolution
     min_cloud_points: int = 1000
+    # 3b. stretches (:class:`StretchClouds`; off by default, :func:`stretch_params` has the values studied): each
+    # side of a comparison is the keyframe with up to this many tracked frames on each side of it in time (0: the
+    # keyframe alone), within these limits of the keyframe and never across a lost frame or a jump
+    stretch_side: int = 0
+    stretch_max_s: float = 0.5
+    stretch_max_mm: float = 30.0
+    stretch_max_deg: float = 10.0
+    # 2b. this share of the candidates is kept for pairs more than far_s seconds apart, spread over the scan (0: off)
+    far_share: float = 0.0
+    far_s: float = 30.0
     # 4. verification
     icp_iterations: tuple[int, int, int] = (30, 15, 10)
     icp_fine_mm: float = 3.0
@@ -316,9 +342,22 @@ class StraightenParams:
             raise ValueError("icp_iterations needs three levels (coarse, middle, fine)")
         for name in ("kf_travel_mm", "kf_rotation_deg", "kf_max_gap_s", "voxel_mm", "coarse_voxel_mm", "icp_fine_mm",
                      "loop_sigma_mm", "drift_mm_per_frame", "drift_deg_per_frame", "loop_prune_mm", "tag_sigma_px",
-                     "tag_sigma_view_px", "tag_drift_deg_per_frame", "tag_gate_mm", "tag_pre_gate_mm"):
+                     "tag_sigma_view_px", "tag_drift_deg_per_frame", "tag_gate_mm", "tag_pre_gate_mm", "stretch_max_s",
+                     "stretch_max_mm", "stretch_max_deg", "far_s"):
             if not float(getattr(self, name)) > 0:
                 raise ValueError(f"{name} must be positive")
+        if int(self.stretch_side) < 0:
+            raise ValueError("stretch_side must be 0 or more")
+        if not 0.0 <= float(self.far_share) <= 1.0:
+            raise ValueError("far_share must be between 0 and 1")
+
+
+def stretch_params(params: StraightenParams | None = None) -> StraightenParams:
+    """``params`` with the second way of lining up the passes (module docstring, "Stretches"): stretches of up to four
+    frames a side, 72 candidates with a third of them kept for pairs more than 30 s apart, and without the tags' step.
+    It helps some scans and harms others: see the module docstring."""
+    return replace(params if params is not None else StraightenParams(), stretch_side=4, stretch_max_s=0.5, stretch_max_mm=30.0,
+                   stretch_max_deg=10.0, far_share=1.0 / 3.0, far_s=30.0, max_candidates=72, tags=False)
 
 
 # --------------------------------------------------------------------------- trajectory.csv
@@ -441,10 +480,37 @@ def _cumulative_travel(rows: Sequence[TrajectoryRow]) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------- 2. loop candidates
-def find_loop_candidates(T_kf: np.ndarray, travel_kf: np.ndarray,
-                         params: StraightenParams | None = None) -> list[tuple[int, int]]:
+def _with_far(order: list[tuple[int, int]], times: np.ndarray, p: StraightenParams) -> list[tuple[int, int]]:
+    """At most ``max_candidates`` of ``order`` (all candidates, best first), ``far_share`` of them kept for pairs more
+    than ``far_s`` apart in time: the best one of every pair of ``far_s``-long moments in turn, so that they spread over
+    the scan. The rest as always, best first."""
+    cap = int(p.max_candidates)
+    t0, dt = float(times[0]), float(p.far_s)
+    cells: dict[tuple[int, int], list[int]] = {}
+    n_far = 0
+    for k, (a, b) in enumerate(order):
+        if times[b] - times[a] > dt:
+            cells.setdefault((int((times[a] - t0) // dt), int((times[b] - t0) // dt)), []).append(k)
+            n_far += 1
+    want = min(n_far, int(math.ceil(float(p.far_share) * cap)))
+    chosen: list[int] = []
+    turn = 0
+    while len(chosen) < want:
+        chosen += sorted(c[turn] for c in cells.values() if len(c) > turn)[: want - len(chosen)]
+        turn += 1
+    taken = set(chosen)
+    for k in range(len(order)):
+        if len(taken) >= cap:
+            break
+        taken.add(k)
+    return [order[k] for k in sorted(taken)]
+
+
+def find_loop_candidates(T_kf: np.ndarray, travel_kf: np.ndarray, params: StraightenParams | None = None,
+                         times: np.ndarray | None = None) -> list[tuple[int, int]]:
     """Keyframe pairs ``(a, b)``, ``a < b``, that probably see the same surface from similar
-    directions but lie far apart along the scan (module docstring, step 2), best first."""
+    directions but lie far apart along the scan (module docstring, step 2), best first. ``times``: the keyframes' times
+    (s), needed for ``far_share``."""
     p = params if params is not None else StraightenParams()
     T_kf = np.asarray(T_kf, dtype=np.float64)
     K = len(T_kf)
@@ -468,6 +534,15 @@ def find_loop_candidates(T_kf: np.ndarray, travel_kf: np.ndarray,
     order = np.argsort(dist / p.loop_max_dist_mm + ang / p.loop_max_angle_deg, kind="stable")
     r = int(p.candidate_spacing)
     out: list[tuple[int, int]] = []
+    if p.far_share > 0 and times is not None:
+        near = np.zeros((K, K), dtype=bool)  # pairs within the spacing of one already in the list
+        for k in order:
+            a, b = int(ia[k]), int(ib[k])
+            if near[a, b]:
+                continue
+            out.append((a, b))
+            near[max(0, a - r): a + r + 1, max(0, b - r): b + r + 1] = True
+        return _with_far(out, np.asarray(times, dtype=np.float64), p)
     for k in order:
         a, b = int(ia[k]), int(ib[k])
         if any(abs(a - a2) <= r and abs(b - b2) <= r for a2, b2 in out):
@@ -529,6 +604,7 @@ class KeyframeClouds:
         self._rays = np.stack([x, y, np.ones_like(x)], axis=-1)
         self._o = o
         self._cache: dict[int, _Cloud | None] = {}
+        self.sizes: dict[int, tuple[int, int]] = {}  # per cloud asked for: (points, frames it was made from)
         self.timings_ms: dict[str, float] = {"read": 0.0, "depth": 0.0, "cloud": 0.0}
 
     @property
@@ -541,25 +617,34 @@ class KeyframeClouds:
 
     def depth(self, pos: int) -> np.ndarray:
         """Filtered depth (mm, 0 = invalid) of the frame at recording position ``pos``."""
+        t0 = time.perf_counter()
+        pair = self._read(pos)
+        self.timings_ms["read"] += 1e3 * (time.perf_counter() - t0)
+        return self._depth_of(*pair)
+
+    def _read(self, pos: int) -> tuple[np.ndarray, np.ndarray]:
+        fr = self.reader.frame(pos)
+        return self.rectifier.rectify(fr.left, fr.right)
+
+    def _depth_of(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
         from ohs.app.pipeline import tracking_depth  # noqa: PLC0415
 
         t0 = time.perf_counter()
-        fr = self.reader.frame(pos)
-        left, right = self.rectifier.rectify(fr.left, fr.right)
-        t1 = time.perf_counter()
         d = self.estimator.compute(left, right)
         if self.filter_px > 0:
             d = tracking_depth(d, self.filter_px, work_size=self.work_size)
-        t2 = time.perf_counter()
-        self.timings_ms["read"] += 1e3 * (t1 - t0)
-        self.timings_ms["depth"] += 1e3 * (t2 - t1)
+        self.timings_ms["depth"] += 1e3 * (time.perf_counter() - t0)
         return d
 
     def _points_normals(self, depth: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Back-projected grid points (frame C, mm) and normals towards the camera, from central
         differences of the (smoothed) depth on the sampling grid; points without four valid,
         continuous neighbours are dropped."""
-        z = depth[self._o::self.stride, self._o::self.stride].astype(np.float64)
+        return self._grid_points(depth[self._o::self.stride, self._o::self.stride])
+
+    def _grid_points(self, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """:meth:`_points_normals` of the depth on the sampling grid."""
+        z = z.astype(np.float64)
         X = self._rays * z[..., None]
         c = z[1:-1, 1:-1]
         jump = 3.0 * self.stride * c / self.K[0, 0] + 2.0  # allowed step to a neighbour (grazing surfaces)
@@ -597,16 +682,24 @@ class KeyframeClouds:
         self.timings_ms["cloud"] += 1e3 * (time.perf_counter() - t0)
         return pts
 
+    def _surface(self, pos: int) -> tuple[np.ndarray, np.ndarray, int]:
+        """Points and normals (frame C of the frame at ``pos``) that its cloud is made from, and of how many frames."""
+        d = self.depth(pos)
+        t0 = time.perf_counter()
+        P, N = self._points_normals(d)
+        self.timings_ms["cloud"] += 1e3 * (time.perf_counter() - t0)
+        return P, N, 1
+
     def get(self, pos: int) -> _Cloud | None:
         """The cloud of the frame at recording position ``pos`` (``None``: too little depth)."""
         if pos in self._cache:
             return self._cache[pos]
         o3d = self._o3d
         p = self.params
-        d = self.depth(pos)
+        P, N, n_frames = self._surface(pos)
         t0 = time.perf_counter()
-        P, N = self._points_normals(d)
         cloud: _Cloud | None = None
+        self.sizes[pos] = (len(P), n_frames)
         if len(P) >= p.min_cloud_points:
             from scipy.spatial import cKDTree  # noqa: PLC0415
 
@@ -617,6 +710,7 @@ class KeyframeClouds:
             coarse = fine.voxel_down_sample(float(p.coarse_voxel_mm))
             coarse.normalize_normals()
             n = len(fine.points)
+            self.sizes[pos] = (n, n_frames)
             if n >= p.min_cloud_points:
                 levels = []
                 for pcd in (fine, coarse):
@@ -627,6 +721,104 @@ class KeyframeClouds:
         self.timings_ms["cloud"] += 1e3 * (time.perf_counter() - t0)
         self._cache[pos] = cloud
         return cloud
+
+
+_STRETCH_ROW_GAP = 3  # rows this many frame numbers apart still follow each other (Standard quality skips frames)
+_STRETCH_JUMP_MM = 3.0  # a step between two rows longer than this and than _STRETCH_JUMP_RATIO of the usual step: a jump
+_STRETCH_JUMP_RATIO = 4.0
+_STRETCH_FACING = 0.1  # a neighbour's point counts when the keyframe's camera sees its face (cosine at least this)
+
+
+def stretch_rows(rows: Sequence[TrajectoryRow], k: int, params: StraightenParams) -> list[int]:
+    """Positions in ``rows`` of the frames taken with keyframe row ``k`` (module docstring, "Stretches"), without ``k``:
+    on each side in time the tracked rows that follow each other without a lost frame or a jump, within the limits of the
+    keyframe, at most ``stretch_side`` of them, spread evenly up to the farthest."""
+    p = params
+    T_inv, t0 = invert_se3(rows[k][3]), float(rows[k][1])
+    out: list[int] = []
+    for side in (-1, 1):
+        got: list[int] = []
+        steps: list[float] = []
+        m = k
+        while 0 <= m + side < len(rows):
+            n = m + side
+            if not rows[n][2] or abs(rows[n][0] - rows[m][0]) > _STRETCH_ROW_GAP:
+                break
+            D = T_inv @ rows[n][3]
+            if (abs(float(rows[n][1]) - t0) > p.stretch_max_s or np.linalg.norm(D[:3, 3]) > p.stretch_max_mm
+                    or rotation_angle_deg(D[:3, :3]) > p.stretch_max_deg):
+                break
+            E = invert_se3(rows[m][3]) @ rows[n][3]
+            step = float(np.linalg.norm(E[:3, 3]) + p.view_distance_mm * math.radians(rotation_angle_deg(E[:3, :3])))
+            if steps and step > _STRETCH_JUMP_MM and step > _STRETCH_JUMP_RATIO * float(np.median(steps)):
+                break
+            steps.append(step)
+            got.append(n)
+            m = n
+        if len(got) > p.stretch_side:
+            got = [got[int(round(q))] for q in np.linspace(0, len(got) - 1, int(p.stretch_side) + 1)[1:]]
+        out += got
+    return sorted(out)
+
+
+class StretchClouds(KeyframeClouds):
+    """:class:`KeyframeClouds` whose cloud of a keyframe also holds the smoothed depth of the frames around it in time
+    (:func:`stretch_rows`), carried into the keyframe's frame by the tracked poses (module docstring, "Stretches")."""
+
+    def __init__(self, reader: Any, calib: Any, params: StraightenParams, rows: Sequence[TrajectoryRow],
+                 depth_params: Any = None, check: Callable[[], None] | None = None) -> None:
+        super().__init__(reader, calib, params, depth_params)
+        self._rows = rows
+        self._check = check
+        self._row_of = {int(r[0]): k for k, r in enumerate(rows)}
+        self._pos_of = {int(i): k for k, i in enumerate(reader.indices)}
+        self._grids: dict[int, np.ndarray] = {}  # recording position -> depth on the sampling grid (0.25 MB a frame)
+
+    def _measure(self, positions: Sequence[int]) -> None:
+        """The depth of the frames that have none yet; the next pictures are read while the depth of one is worked out."""
+        todo = [q for q in positions if q not in self._grids]
+        with ThreadPoolExecutor(max_workers=1) as reading:
+            pairs = [reading.submit(self._read, q) for q in todo]
+            try:
+                for q, pair in zip(todo, pairs):
+                    if self._check is not None:
+                        self._check()
+                    t0 = time.perf_counter()
+                    left, right = pair.result()
+                    self.timings_ms["read"] += 1e3 * (time.perf_counter() - t0)  # what the depth waited for
+                    d = self._depth_of(left, right)
+                    self._grids[q] = d[self._o::self.stride, self._o::self.stride].astype(np.float32)
+            finally:
+                for pair in pairs:
+                    pair.cancel()
+
+    def _one(self, pos: int) -> tuple[np.ndarray, np.ndarray]:
+        t0 = time.perf_counter()
+        P, N = self._grid_points(self._grids[pos])
+        self.timings_ms["cloud"] += 1e3 * (time.perf_counter() - t0)
+        return P, N
+
+    def _surface(self, pos: int) -> tuple[np.ndarray, np.ndarray, int]:
+        k = self._row_of.get(int(self.reader.indices[pos]))
+        around = [] if k is None else [(m, self._pos_of[int(self._rows[m][0])]) for m in stretch_rows(self._rows, k, self.params)
+                                       if int(self._rows[m][0]) in self._pos_of]
+        self._measure([pos] + [q for _, q in around])
+        P, N = self._one(pos)
+        if not around:
+            return P, N, 1
+        Ps, Ns, n = [P], [N], 1
+        T_inv = invert_se3(self._rows[k][3])
+        for m, q in around:
+            P, N = self._one(q)
+            n += 1
+            D = T_inv @ self._rows[m][3]
+            P = P @ D[:3, :3].T + D[:3, 3]
+            N = N @ D[:3, :3].T
+            # only what faces the keyframe's camera: never the other face of a thin part
+            ok = (P[:, 2] > 0) & (np.einsum("ij,ij->i", N, P) < -_STRETCH_FACING * np.linalg.norm(P, axis=1))
+            Ps.append(P[ok])
+            Ns.append(N[ok])
+        return np.concatenate(Ps), np.concatenate(Ns), n
 
 
 def _open3d() -> Any:
@@ -1515,7 +1707,7 @@ def _straighten_loops(
     report["keyframes"] = len(kf_pos)
     report["keyframe_frames"] = [int(i) for i in kf_frames]
     # 2. loop candidates
-    cands = find_loop_candidates(T_kf, travel, p) if len(kf_pos) >= 2 else []
+    cands = find_loop_candidates(T_kf, travel, p, kf_times) if len(kf_pos) >= 2 else []
     report["loop_candidates"] = len(cands)
     timings["keyframes"] = time.perf_counter() - t0
     if not cands:
@@ -1523,7 +1715,8 @@ def _straighten_loops(
                       "No loops found: to let Studio straighten a scan, pass over an earlier part again.")
 
     # 3-4. clouds and verification
-    clouds = KeyframeClouds(reader, calib, p, depth_params)
+    clouds = (StretchClouds(reader, calib, p, rows, depth_params, steps.check) if p.stretch_side > 0
+              else KeyframeClouds(reader, calib, p, depth_params))
     report["compute"] = {"depth": clouds.backend, "device": clouds.device,
                          "cloud_size": list(clouds.rectifier.image_size)}
     pos_of = {int(i): k for k, i in enumerate(reader.indices)}
@@ -1570,6 +1763,7 @@ def _straighten_loops(
         steps.step()
     timings["icp"] = time.perf_counter() - t0
     timings.update({f"clouds_{k}": v / 1e3 for k, v in clouds.timings_ms.items()})
+    sizes = {k: clouds.sizes.get(pos_of[int(kf_frames[k])], (0, 0)) for k in need if k not in missing}
     del kf_cloud, clouds  # the clouds and the depth matcher's (GPU) buffers are not needed any more
     if sum(c.accepted for c in checks) < p.global_min_loops:  # a lone large correction can't bend the scan alone
         for c in checks:
@@ -1577,7 +1771,12 @@ def _straighten_loops(
                 c.accepted = False
                 c.reason = "a correction this large needs a second loop to agree"
     for c in checks:
-        report["candidates"].append({"frames": [int(kf_frames[c.a]), int(kf_frames[c.b])], **c.summary()})
+        two = [sizes.get(k, (0, 0)) for k in (c.a, c.b)]
+        few = [n < p.min_cloud_points for n, _ in two]
+        report["candidates"].append({"frames": [int(kf_frames[c.a]), int(kf_frames[c.b])], **c.summary(),
+                                     "apart_s": round(float(kf_times[c.b] - kf_times[c.a]), 2),
+                                     "points": [int(n) for n, _ in two], "from_frames": [int(n) for _, n in two],
+                                     "short": "both" if all(few) else "first" if few[0] else "second" if few[1] else None})
         if c.accepted:
             gaps[(int(kf_frames[c.a]), int(kf_frames[c.b]))] = c.J2_full
     loops = [c for c in checks if c.accepted]
@@ -1681,6 +1880,7 @@ def _straighten_loops(
         report["loops_accepted"], report["loops"] = 0, []
         if ctx is not None:  # the refuted loops must not reach the tags' step
             ctx["loops"] = []
+            ctx["refused"] = poses  # the path the depth check turned down (a study's)
         report["correction_mm"], report["correction_deg"] = 0.0, 0.0
         for c in report["candidates"]:
             c["kept"] = False
