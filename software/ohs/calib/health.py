@@ -680,12 +680,20 @@ _SAVED_WORDS = {"cameras": "camera calibration", "lasers": "laser calibration", 
 _SAVED_STEP = {"cameras": "Cameras", "lasers": "Lasers", "imu": "Motion sensor (IMU)"}
 
 
-def _saved_findings(saved_grades: dict[str, str] | None) -> list[dict]:
+def _saved_findings(saved_grades: dict[str, str] | None, judged_again: Sequence[str] = ()) -> list[dict]:
     """A step saved as poor with Save anyway: "Check recommended" for its part, with redoing that step to do. The
-    grade is the step's own verdict, measured when it was saved; nothing later clears it but the step done again."""
+    grade is the step's own verdict, measured when it was saved; nothing later clears it but the step done again.
+    ``judged_again``: the parts whose grade is not the saved one but today's check of the step's stored report."""
     out: list[dict] = []
     for part in PARTS:
         if (saved_grades or {}).get(part) != "poor":
+            continue
+        if part in judged_again:
+            out.append({"source": "saved_step", "level": 1, "part": part,
+                        "reason": (f"The {_SAVED_WORDS[part]} was saved before the check became stricter, and today's "
+                                   "check finds it poor. You can still scan with it, but its laser points may be off. "
+                                   f"Doing the {_SAVED_STEP[part]} step again clears this."),
+                        "action": _action(_PART_STEP[part]), "then": None, "kind": "judged_poor", "value": None})
             continue
         out.append({"source": "saved_step", "level": 1, "part": part,
                     "reason": (f"The {_SAVED_WORDS[part]} was saved as poor, below the quality bar, with Save anyway. "
@@ -822,12 +830,13 @@ def scan_status(block: dict | None, *, tracking_model: str | None = None, lines:
 def status(*, saved: Any = None, launch_check: dict | None = None, last_check: dict | None = None,
            scans: Sequence[dict] = (), now: Any = None, max_age_days: float = BOARD_CHECK_MAX_AGE_DAYS,
            window: int = SCANS_WINDOW, agree: int = SCANS_AGREE, mends_rows: bool = False,
-           saved_grades: dict[str, str] | None = None) -> dict:
+           saved_grades: dict[str, str] | None = None, judged_again: Sequence[str] = ()) -> dict:
     """The calibration's status (module docstring, rules 1-5), for the setup state.
 
     ``saved_grades``: ``{part: grade}`` of the calibration steps saved below the quality bar with Save anyway (the
     setup state's record of the step). A step saved as poor is "Check recommended" for its part until the step is done
-    again (:func:`_saved_findings`); usable adds nothing (it works). None or empty: as before.
+    again (:func:`_saved_findings`); usable adds nothing (it works). None or empty: as before. ``judged_again``: the
+    parts whose grade is today's check of the step's stored report, not the one it was saved with (the reason says so).
 
     ``mends_rows``: Make mesh can correct a height mismatch now (``[process] self_calibrate`` on and a level laser,
     :func:`ohs.server.calib_results.corrects_height`); False, the default, when not known. A last check that found one
@@ -861,7 +870,7 @@ def status(*, saved: Any = None, launch_check: dict | None = None, last_check: d
                       frames=it.get("frames"), cpu_path=it.get("cpu_path"), mended=it.get("mended") is True)
         readings.append((it, _answered(r, _time(it.get("when")), rows_ok)))
     scan_f, levels, used = _from_scans(readings, window, agree)
-    findings = board + scan_f + ([launch] if launch else []) + _saved_findings(saved_grades)
+    findings = board + scan_f + ([launch] if launch else []) + _saved_findings(saved_grades, judged_again)
     if (launch_ok or rows_ok is not None) and levels["cameras"] is None:
         levels["cameras"] = 0
     evidence = []

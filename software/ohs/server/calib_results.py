@@ -16,7 +16,9 @@ outliers). Grades:
   views each; good = both, < 0.15 mm, margin only; usable = both, < 0.3 mm (or a plane that needed
   the printed pattern too); poor = one plane only, or worse residuals; failed = none. "Both" means
   every configured laser (``[lasers] lines``, the report's ``names``): with four lasers, a missing
-  plane makes the result poor. ``planes`` lists every configured laser with its fit. A laser whose
+  plane makes the result poor. Excellent and good also need no check recommended for any laser (the fit's own warnings,
+  ``ohs.calib.laser_planes.fit_checks``) and each laser seen near and far (:func:`missing_ends`) in at least 4 views that
+  fit: else usable, "Not enough views yet" when nothing else is short. ``planes`` lists every configured laser with its fit. A laser whose
   sheet cannot measure depth (it passes nearly through a camera centre, the report's ``sheet``:
   ``ohs.vision.laser.sheet_quality``) makes the result poor too, whatever its fit, with a sentence
   saying what to turn; a weak one gets a warning only.
@@ -401,8 +403,122 @@ def depth_text(mm: float | None) -> str | None:
     return ("under 0.1 mm" if mm < 0.05 else f"about {mm:.1f} mm") + f" at {DEPTH_AT_MM:.0f} mm"
 
 
-def _check_words(name: str, e: dict, others: Sequence[float]) -> str | None:
-    """The advice for a laser with a check recommended (None: none)."""
+#: ... the same when the step asks for near or far views of this laser anyway (the advice after it)
+_CHECK_VIEWS_WORDS = "Check recommended for the {label} laser: {what}. The views asked for below help most."
+#: what the person is asked for: a view near, a view far (calib_guide.LASER_TARGETS)
+_END_WORDS = {"near": "about 200 mm (8 in)", "far": "about 420 mm (16 in)"}
+
+
+def _fits(o: dict) -> bool:
+    """Did this view's points stay on the laser's sheet (``per_observation``)?"""
+    from ohs.calib.laser_planes import MIN_POINTS_PER_OBS, VIEW_OFF_INLIERS  # noqa: PLC0415
+
+    n, k = int(o.get("n_points") or 0), int(o.get("n_inliers") or 0)
+    return k >= MIN_POINTS_PER_OBS and k >= VIEW_OFF_INLIERS * n
+
+
+def _views_by_distance(e: dict) -> dict[str, int] | None:
+    """A fitted laser's views that fit, near / between / far (``calib_guide.LASER_COVER_MM``); None for a report without
+    the distances."""
+    from ohs.server.calib_guide import LASER_COVER_MM  # noqa: PLC0415
+
+    po = e.get("per_observation") or []
+    if not po or any(_num(o.get("distance_mm")) is None for o in po):
+        return None
+    lo, hi = LASER_COVER_MM
+    out = {"near": 0, "mid": 0, "far": 0}
+    for o in po:
+        if _fits(o):
+            z = float(o["distance_mm"])
+            out["near" if z < lo else "far" if z >= hi else "mid"] += 1
+    return out
+
+
+def missing_ends(names: Sequence[str], lasers: dict) -> dict[str, list[str]]:
+    """``{"near": [lasers without a near view that fits], "far": [...]}``: a sheet is only known over the distances it was
+    seen at. One view at each end is enough here, a little farther in too (the page asks for two, about 200 and 420 mm);
+    an end no laser lacks is left out."""
+    out: dict[str, list[str]] = {}
+    for n in names:
+        seen = _views_by_distance(lasers.get(n) or {})
+        for end in ("near", "far"):
+            if seen is not None and seen[end] == 0:
+                out.setdefault(end, []).append(n)
+    return {end: out[end] for end in ("near", "far") if end in out}
+
+
+def _too_few(e: dict) -> int | None:
+    """How many views fit, when they are too few to check the fit against itself (``DEPTH_MIN_VIEWS``); else None."""
+    from ohs.calib.laser_planes import DEPTH_MIN_VIEWS  # noqa: PLC0415
+
+    po = e.get("per_observation")
+    k = sum(_fits(o) for o in po or [])
+    return k if po and k < DEPTH_MIN_VIEWS else None
+
+
+def _who(some: Sequence[str], names: Sequence[str]) -> str:
+    """"the vertical laser", "the vertical and the horizontal lasers", "both lasers", "all 4 lasers"."""
+    if len(some) == 1:
+        return f"the {_label(some[0])} laser"
+    if len(some) == len(names):
+        return "both lasers" if len(names) == 2 else f"all {len(names)} lasers"
+    return _and([f"the {_label(n)}" for n in some]) + " lasers"
+
+
+def _ends_advice(end: str, some: Sequence[str], names: Sequence[str]) -> str:
+    who = _who(some, names)
+    lines = f"{who}'s line" if len(some) == 1 else f"the lines of {who}"
+    return (f"Add a {end} view: hold the board {_END_WORDS[end]} from the scanner, with {lines} on the white margin.")
+
+
+def _lack(ends: Sequence[str], some: Sequence[str], names: Sequence[str]) -> str:
+    """"the vertical laser has no near view yet", "neither laser has a near view or a far view yet"."""
+    if len(some) == len(names) > 1:
+        who = "neither laser" if len(names) == 2 else f"none of the {len(names)} lasers"
+        return f"{who} has {' or '.join(f'a {e} view' for e in ends)} yet"
+    return f"{_who(some, names)} {'has' if len(some) == 1 else 'have'} {' and '.join(f'no {e} view' for e in ends)} yet"
+
+
+def _not_enough(ends: dict[str, list[str]], few: Sequence[str], names: Sequence[str]) -> str:
+    """What the views lack, as the end of a sentence."""
+    if len(ends) == 2 and ends["near"] == ends["far"]:
+        out = [_lack(("near", "far"), ends["near"], names)]
+    else:
+        out = [_lack((end,), some, names) for end, some in ends.items()]
+    if few:
+        out.append(f"{_who(few, names)} {'has' if len(few) == 1 else 'have'} too few views to check the fit")
+    return ", and ".join(out)
+
+
+def judge_again(planes: dict, report: dict, *, lines: Sequence[str] | None = None, turned: bool = False) -> dict | None:
+    """A stored Lasers step's report judged as the step judges today, for display only: the report is not changed. None
+    when it holds too little (a report without the points per view). What it never measured (the left-out views, the
+    distances) is not held against it."""
+    import copy  # noqa: PLC0415
+
+    from ohs.calib import laser_planes as lp  # noqa: PLC0415
+
+    lasers, res = report.get("lasers") or {}, report.get("residuals") or {}
+    if not planes or any(not (lasers.get(n) or {}).get("per_observation") or not res.get(n) for n in planes):
+        return None
+    rep = copy.deepcopy(report)
+    for n in planes:
+        e = rep["lasers"][n]
+        po = e["per_observation"]
+        if e.get("views_off") is None:
+            e["views_off"] = [int(o["index"]) for o in po if o["n_inliers"] < lp.VIEW_OFF_INLIERS * o["n_points"]]
+            e["views_off_share"] = round(len(e["views_off"]) / len(po), 4)
+        if e.get("views_rejected") is None:
+            e["views_rejected"] = [int(o["index"]) for o in po if o["n_points"] >= lp.CHECK_VIEW_POINTS
+                                   and o["n_inliers"] < lp.CHECK_VIEW_INLIERS * o["n_points"]]
+    lp.fit_checks(rep)
+    return build_result("lasers", planes, rep, lines=lines, turned=turned)
+
+
+def _check_words(name: str, e: dict, others: Sequence[float], rms_all: float | None = None,
+                 asked: bool = False) -> str | None:
+    """The advice for a laser with a check recommended (None: none). ``rms_all``: the rms of all its points; ``asked``:
+    near or far views of it are asked for in an advice after this one."""
     why = (e.get("check") or {}).get("why") or []
     if not why:
         return None
@@ -411,6 +527,8 @@ def _check_words(name: str, e: dict, others: Sequence[float]) -> str | None:
     if ("rms" in why or "rms_vs_others" in why) and rms is not None:
         vs = f", against {min(others):.2f} to {max(others):.2f} mm for the other lasers" if others else ""
         parts.append(f"its line lies typically {rms:.2f} mm from its plane{vs}")
+    if "rms_all" in why and rms_all is not None:
+        parts.append(f"with every view counted, its line lies typically {rms_all:.2f} mm from its plane")
     frac = _num(e.get("inlier_fraction"))
     if "inliers" in why and frac is not None:
         parts.append(f"{100.0 * (1.0 - frac):.0f} % of its points did not fit the plane")
@@ -420,7 +538,12 @@ def _check_words(name: str, e: dict, others: Sequence[float]) -> str | None:
     depth = _num(e.get("depth_error_mm"))
     if "depth" in why and depth is not None:
         parts.append(f"its depth may be off by {depth_text(depth)}")
-    words = _CHECK_DEPTH_WORDS if why == ["depth"] else _CHECK_WORDS
+    missed = _num((e.get("left_out_mm") or {}).get("median"))
+    if "left_out" in why and missed is not None:
+        parts.append(f"a view left out of the fit is typically missed by {missed:.2f} mm in depth")
+    words = _CHECK_WORDS
+    if set(why) <= {"depth", "left_out"}:
+        words = _CHECK_VIEWS_WORDS if asked else _CHECK_DEPTH_WORDS
     return words.format(label=_label(name), what="; ".join(parts) or "its fit is looser than it should be")
 
 
@@ -511,6 +634,8 @@ def _planes_list(names: Sequence[str], planes: dict, report: dict) -> list[dict]
 
 def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | None,
             lines: Sequence[str] | None = None, turned: bool = False) -> dict:
+    from ohs.calib.laser_planes import CHECK_INLIERS, CHECK_LEFT_OUT_MM  # noqa: PLC0415
+
     lasers = report.get("lasers") or {}
     res = report.get("residuals") or {}
     region = report.get("region_used") or {}
@@ -532,8 +657,17 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
                               None if med is None else med < 0.15,
                               "How far the laser points lie from where the calibration puts the line."))
         n_obs, n_in = int(e.get("n_observations", 0)), int(e.get("n_inliers", e.get("n_points", 0)))
-        metrics.append(metric(f"{title} laser: points", f"{n_in} points from {n_obs} views (aim for two near, two "
-                              "far and one between)", n_obs >= 5, "Laser points used for the fit, and from how many views."))
+        frac = _num(e.get("inlier_fraction"))
+        loose = "" if frac is None or frac > 0.995 else f"; {100.0 * (1.0 - frac):.0f} % did not fit"
+        metrics.append(metric(f"{title} laser: points", f"{n_in} points from {n_obs} views{loose} (aim for two near, two "
+                              "far and one between)", n_obs >= 5 and (frac is None or frac >= CHECK_INLIERS),
+                              "Laser points used for the fit, and from how many views."))
+        seen = _views_by_distance(e)
+        if seen is not None:
+            metrics.append(metric(f"{title} laser: distances", f"{seen['near']} near, {seen['mid']} between, {seen['far']} "
+                                  "far (want one near and one far)", seen["near"] > 0 and seen["far"] > 0,
+                                  "The views that fit, by how far the board was: near is about 200 mm (8 in), far about "
+                                  "420 mm (16 in). A laser is measured only over the distances it was seen at."))
         if "depth_error_mm" in e and (_sheet(e) or {}).get("measures", "ok") == "ok":
             # X4r-11 3b: what the fit costs in depth, from leaving one view out (shown also when all is well)
             depth = _num(e.get("depth_error_mm"))
@@ -543,6 +677,14 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
                                   grade == "good", "How far a depth measured with this laser may be off because of "
                                   "where the calibration put its line (one standard deviation, from leaving one view "
                                   "out: from few views it is itself uncertain by a third or more)."))
+            out = e.get("left_out_mm")
+            if isinstance(out, dict) and _num(out.get("median")) is not None:
+                missed = float(out["median"])
+                metrics.append(metric(f"{title} laser: left-out view", f"missed by {missed:.2f} mm in depth, at worst "
+                                      f"{float(out['worst']):.2f} mm (want under {CHECK_LEFT_OUT_MM:.1f} mm)",
+                                      {"good": True, "weak": False}.get(depth_grade(missed)),
+                                      "Each view in turn is left out and compared with where the others put the line: "
+                                      "how far it is off is about what a scan would be off by."))
         elif "depth_error_mm" not in e:  # a report from before the depth error: the points' scatter, as it was
             std_deg, std_mm = _num(e.get("normal_std_deg")), _num(e.get("d_std_mm"))
             if std_deg is not None:
@@ -586,6 +728,10 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
     check = [n for n in fitted if ((lasers.get(n) or {}).get("check") or {}).get("recommended")]
     # lstep: views that disagree about a laser's sheet cannot tell which sheet is right: never good or usable
     disagree = [n for n in check if "views_disagree" in (((lasers.get(n) or {}).get("check") or {}).get("why") or [])]
+    # not enough yet: a laser never seen near or far, or in too few views to check its fit. Not said beside a sheet that
+    # cannot measure or views that disagree: more views do not mend those
+    ends = {} if cannot or disagree else missing_ends(fitted, lasers)
+    few = [] if cannot or disagree else [n for n in fitted if _too_few(lasers.get(n) or {}) is not None]
     if cannot or disagree:
         grade = "poor"
     elif both and not fallback and worst < 0.05 and n_obs >= 5:  # two near, two far, one between
@@ -605,9 +751,18 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
             adv.append(advice(_disagree_words(n, lasers[n], report), "start_over"))
             continue
         others = [r for r in (_num((lasers.get(m) or {}).get("rms_mm")) for m in fitted if m != n) if r is not None]
-        adv.append(advice(_check_words(n, lasers[n], others) or "", None))
-    if check and grade in ("excellent", "good"):
-        grade = "usable"  # good only without a check recommended
+        adv.append(advice(_check_words(n, lasers[n], others, _num((res.get(n) or {}).get("rms_mm")),
+                                       any(n in some for some in ends.values())) or "", None))
+    fits_well = grade in ("excellent", "good")
+    if (check or ends or few) and fits_well:
+        grade = "usable"  # good only without a check recommended, and with every laser seen near and far
+    for end, some in ends.items():
+        adv.append(advice(_ends_advice(end, some, names), "add_views"))
+    for n in few:
+        k = _too_few(lasers[n])
+        adv.append(advice(f"The {_label(n)} laser has only {k} view{'s' if k != 1 else ''} that fit{'s' if k == 1 else ''}: "
+                          "from 4 on the step can tell whether they agree. Add views with its line on the white margin.",
+                          "add_views"))
     missing = [n for n in names if n not in fitted]
     for n in missing:
         adv.append(advice(f"Add views where the {_label(n)} line crosses the white margin {_margin_where(n)} the pattern.",
@@ -619,7 +774,7 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
     for n in fallback:
         adv.append(advice(f"Hold the board so the {_label(n)} line crosses the white margin, not just the pattern.",
                           "add_views"))
-    if n_obs < 5:  # the Lasers step asks for two views near, two far and one between (X4r-11 3b)
+    if n_obs < 5 and not ends and not few:  # the Lasers step asks for two views near, two far and one between (X4r-11 3b)
         adv.append(advice("Add views near (about 200 mm, 8 in) and far (about 420 mm, 16 in), two at each end at "
                           "different tilts.", "add_views"))
     bad = sum(v["bad"] for v in per_view)
@@ -634,6 +789,9 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
         headline = f"{grade.capitalize()} laser calibration"
         verdict = (f"{every} laser lines are calibrated well. The laser points lie within {fit} of their lines "
                    "(median).")
+    elif grade == "usable" and fits_well and not check:  # only the views fall short: not an error
+        headline = "Not enough views yet"
+        verdict = f"{every} laser lines fit well so far ({fit} median), but {_not_enough(ends, few, names)}."
     elif grade == "usable":
         headline = "Usable laser calibration"
         verdict = (f"{'Both' if two else every} lines are calibrated ({fit} median), "
@@ -642,6 +800,9 @@ def _lasers(planes: dict, report: dict, view_ids: Sequence[int], truth: tuple | 
                       f"but a check is recommended for the {' and the '.join(_label(n) for n in check)} "
                       f"laser{'s' if len(check) > 1 else ''} (below)." if check else
                       "but the fit is looser than it should be."))
+        if ends or few:
+            lacks = _not_enough(ends, few, names)
+            verdict += f" {lacks[:1].upper()}{lacks[1:]}."
     else:
         headline = "Poor laser calibration"
         if cannot:

@@ -230,6 +230,19 @@ def find_recording(base: Path, kind: str, old: Any) -> Path | None:
     return None
 
 
+def judge_lasers(base: Path, calib: Any, turned: bool = False) -> dict | None:
+    """The laser planes of ``calib`` judged as the Lasers step judges today, from the kept report of the views they were
+    solved from (:func:`calib_results.judge_again`): the step's result, or None (no such recording, or a report too
+    old). Only reads."""
+    from ohs.server import calib_results
+
+    rec = find_recording(base, "lasers", calib)
+    report = _read_json(rec / "calib_report_lasers.json") if rec is not None else None
+    if report is None:
+        return None
+    return calib_results.judge_again(dict(calib.lasers), report, lines=tuple(calib.lasers), turned=turned)
+
+
 def _spec_of(meta: dict, fallback: Any) -> Any:
     """The board as the recording was made with it (its print scale included)."""
     from ohs.calib.board import CharucoSpec

@@ -592,6 +592,7 @@ Everything in the M2 section is implemented as written, with these clarification
     `"good"` up to 0.5 mm, `"fair"` up to 0.8, `"weak"` above. All null under 4 views with its line, when its views do
     not fit one sheet, or when the laser cannot measure depth; `depth_note` then says why.
   - It only informs: `ready`, capture and solve never wait for it. `target_views` of the step is now `[5, 10]`.
+  - *Since 2026-12-24* the Lasers result is `usable` with the headline "Not enough views yet" when a laser lacks a view under 250 mm, one from 360 mm, or 4 views that fit. The report also has `lasers.<n>.left_out_mm: {median, worst, worst_index, views} | null` (each view left out of the fit in turn, missed by how much along the measuring ray) and `per_observation[].distance_mm`; `check.why` can also be `left_out` and `rms_all`. Setup: `parts.lasers.judged: "again"` when `grade` and `verdict` are today's judgement of the kept report (display only, nothing saved); the health reason has the kind `judged_poor`.
   - The solve's report has `depth_error_mm` and `check: {recommended, why}` per laser; a check recommended lowers an
     "excellent" or "good" result to "usable" and adds one advice line. Saving is not blocked.
 - Hints:

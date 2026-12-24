@@ -151,6 +151,10 @@ LASER_END_VIEWS = {"near": 2, "mid": 1, "far": 2}
 # X4r-11 review 4) all four lines cross the white margin in both pictures with the board flat over about 18 x 15 cm of
 # board positions at 200 mm and at none at 180 mm (there only tilted); the bin ends at 220 mm, so 200 has room both ways
 LASER_TARGETS = {"near": (200, 8), "mid": (300, 12), "far": (420, 16)}
+# ... and what the result needs of them: a view nearer the near target than the middle one (under 250 mm), and one nearer
+# the far one (from 360 mm). The page asks for more (LASER_END_VIEWS views inside DISTANCE_BINS), so that a few
+# centimetres less do not fail a sound calibration
+LASER_COVER_MM = (250.0, 360.0)
 NEAR_FOUR_STEP = ("Close up the board may sit anywhere in the picture; if a laser line misses the white margin, tilt "
                   "the board a little.")
 #: why a laser's row has no depth error (calib_depth.LiveDepth's ``why``), in plain words
@@ -1409,6 +1413,46 @@ def ends_full(ends: dict[str, dict[str, int]]) -> bool:
     return all(e[b] >= need for e in ends.values() for b, need in LASER_END_VIEWS.items())
 
 
+def missing_ends(views: Sequence[Any], names: Sequence[str]) -> dict[str, list[str]]:
+    """``{"near": [lasers no near view shows], "far": [...]}`` (:data:`LASER_COVER_MM`), an end no laser lacks left out:
+    what the result is not good without (``calib_results.missing_ends``). A laser no view shows at all is left out
+    (:data:`UNSEEN_HINT`)."""
+    out: dict[str, list[str]] = {}
+    for n in names:
+        ends = [_cover_end(getattr(v, "distance_mm", None)) for v in views if _view_shows(v, n)]
+        for b in ("near", "far"):
+            if ends and b not in ends:
+                out.setdefault(b, []).append(n)
+    return {b: out[b] for b in ("near", "far") if b in out}
+
+
+def _cover_end(distance_mm: float | None) -> str | None:
+    """"near" or "far" when a view at this distance covers that end (:data:`LASER_COVER_MM`), else None."""
+    if distance_mm is None:
+        return None
+    return "near" if distance_mm < LASER_COVER_MM[0] else "far" if distance_mm >= LASER_COVER_MM[1] else None
+
+
+def fills_missing_end(d: Any, views: Sequence[Any], names: Sequence[str]) -> bool:
+    """Would a view here be the first near or far one of some laser whose line is on the margin now? Such a view is still
+    taken by itself after the usual number of views (at most one per laser and end)."""
+    some = missing_ends(views, names).get(_cover_end(getattr(d, "distance_mm", None)) or "", [])
+    pts, margin = getattr(d, "line_points", None) or {}, getattr(d, "margin", None) or {}
+    return any(int(pts[n] if pts.get(n) is not None else margin.get(_family(n), 0)) >= LINE_MIN_POINTS for n in some)
+
+
+def _missing_words(ends: dict[str, list[str]], names: Sequence[str]) -> str:
+    """"a view near (about 200 mm, 8 in) with the vertical laser line and a view far (...) with every laser line"."""
+    out = []
+    for b, some in ends.items():
+        mm, inch = LASER_TARGETS[b]
+        labels = [line_label(n) for n in some]
+        who = ("every laser line" if len(some) == len(names) > 1 else f"the {labels[0]} laser line" if len(labels) == 1 else
+               f"the {', '.join(labels[:-1])} and {labels[-1]} laser lines")
+        out.append(f"a view {b} (about {mm} mm, {inch} in) with {who}")
+    return " and ".join(out)
+
+
 def laser_rows(views: Sequence[Any], names: Sequence[str], image_size: tuple[int, int],
                depth: dict[str, dict] | None) -> list[dict]:
     """The Lasers step's rows, one per laser (CalibLaserRow): its views near / in the middle / far against what
@@ -1678,6 +1722,11 @@ def next_hint(kind: str, d: Detection | None, views: Sequence[Any], image_size: 
     lo, hi = target_views
     finish = finish_label(kind)
     if len(views) >= hi:
+        if kind == "lasers":  # never asked for for ever, but said: without them the result is "not enough views yet"
+            names = tuple(d.names) if d is not None and d.names else _view_names(views)
+            ends = missing_ends(views, names)
+            if ends:
+                return _hint(f"Enough views: press {finish}, or first add {_missing_words(ends, names)}: there is none yet")
         return _hint(f"Enough views: press {finish}")
     if len(views) >= lo:
         return _hint(f"Good coverage: add a few more varied views, or press {finish}")

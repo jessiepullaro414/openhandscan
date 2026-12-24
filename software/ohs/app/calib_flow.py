@@ -48,6 +48,7 @@ from ohs.calib.laser_planes import (
     check_laser_planes,
     family_points,
     fit_checks,
+    mark_residuals,
     fit_laser_planes,
     make_observation,
     points_by_laser,
@@ -281,6 +282,7 @@ def laser_observations_from_recording(
             row.update(lit=str(lit["laser"]), view=int(lit["view"]))
         obs = make_observation(left_r, K, spec, lines.as_dict(), margin_mm, region=region, paper=paper)
         if obs is not None:
+            obs.baseline_mm = float(rect.baseline)
             if lit is not None:
                 obs.lit = str(lit["laser"])
             row.update(board=True, n_corners=obs.n_corners, reproj_rms_px=obs.reproj_rms_px)
@@ -329,6 +331,8 @@ def lasers_from_recording(
         stereo_validate=stereo_validate, laser_params=laser_params, progress=progress, names=names,
     )
     log.info("laser calibration: board found in %d of %d frames", len(observations), len(per_frame))
+    stereo = getattr(calib, "stereo", None)  # a stand-in calibration without cameras: nothing to say about depth
+    base = float(stereo.baseline) if stereo is not None else None
     planes, report = fit_laser_planes(observations, K, names=names, ransac_thresh_mm=ransac_thresh_mm, region=region)
     region_used = {name: region for name in planes}
     missing = [n for n in names if n not in planes]
@@ -372,8 +376,6 @@ def lasers_from_recording(
         # can each sheet measure depth (ohs.vision.laser.sheet_quality)? A sheet through (nearly) a camera centre fits
         # as well as any, but its line hardly moves with the depth: the step says so (calib_results). The plane is kept:
         # it is what the laser does, and a scan leaves such a sheet out by itself.
-        stereo = getattr(calib, "stereo", None)  # a stand-in calibration without cameras: nothing to say
-        base = float(stereo.baseline) if stereo is not None else None
         for name, plane in planes.items():
             if base is not None and is_line_name(name) and name in report["lasers"]:
                 sheet = sheet_report(plane, K, base)
@@ -385,8 +387,8 @@ def lasers_from_recording(
                                 else "measures depth less precisely than the others")
     # which fit is worse than a good one's, and the depth error each leaves (X4r-11 3b; after the margin refit, which
     # may have replaced entries, and after the sheets' lever, which leaves a short-lever sheet its own message)
-    stereo = getattr(calib, "stereo", None)
     fit_checks(report, camera=None if stereo is None else (K, tuple(int(v) for v in stereo.image_size), float(stereo.baseline)))
+    mark_residuals(report)
     if calib.lasers:
         report["change_vs_input"] = {n: _plane_change(calib.lasers[n], planes[n]) for n in planes if n in calib.lasers}
     # one laser at a time, channels not in geometric order: the planes were named by geometry

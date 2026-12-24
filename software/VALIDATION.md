@@ -13376,6 +13376,29 @@ and in 11 of 70 simulated ones, none of them worse. `horizontal` also bends alon
 left one's line of sight (`measuring_eyes`). In simulation that left 0.3 to 0.55 mm on large sheet errors. The path's gain on unseen points hardly
 changes: 161108 0.66 -> 0.45 (before: 0.44), 234955 0.66 -> 0.49 (0.49).
 
+## The Lasers step: good must mean good (2026-12-24)
+
+The calibration of 2026-12-17 23:46 was saved as usable, with one level laser called "good" at an rms of 1.72 mm over all its points, 3 of 13 views
+rejected and the step's own check recommended. Now an rms over all points above 0.30 mm, or a left-out view missed by more than 0.8 mm (median, along
+the ray), recommends a check, and good needs a view under 250 mm, one from 360 mm and 4 views that fit, for every laser. All recordings kept
+here, solved again (processor):
+
+| recording | saved as | before this change | now |
+|---|---|---|---|
+| 12-13 21:45 | good | poor | poor |
+| 12-13 21:56 | good | usable | usable |
+| 12-14 18:43 | poor | poor | poor |
+| 12-15 10:13 | usable | poor | poor |
+| 12-16 15:59 | usable | usable | usable |
+| 12-17 23:22 | usable | usable | usable |
+| 12-17 23:46 | usable | poor | poor |
+| simulator, 2 and 4 lasers | excellent | excellent | excellent |
+| simulator, 4 lasers one at a time, 261 to 383 mm | good | excellent | usable, "Not enough views yet" |
+
+What makes the bad ones poor is "views disagree" (2026-12-20). The left-out miss does not separate good from bad here (0.08 to 1.95 mm without a gap), so
+it only recommends a check. **No real recording would be green, before or now**: their views lie at one distance (230 to 360 mm). That a sound
+calibration made by hand comes out green rests on the simulator alone.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

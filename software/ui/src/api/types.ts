@@ -389,8 +389,9 @@ export type StepId = "connect" | "selftest" | "print" | "stereo" | "lasers" | "i
 export type StepState = "done" | "todo" | "warn" | "optional";
 export type SetupStep = { id: StepId; state: StepState; summary: string; when: string | null };
 /** Recorded by Studio when it saved that part of the calibration. `grade` and `verdict` only for a step saved below
- * the quality bar with Save anyway (its step row then says "Saved as usable: ..." / "Saved as poor: ..."). */
-export type PartInfo = { when: string; summary: string; session: string | null; grade?: "usable" | "poor"; verdict?: string };
+ * the quality bar with Save anyway (its step row then says "Saved as usable: ..." / "Saved as poor: ..."). `judged`
+ * "again" (lasers): they are today's judgement of views saved before the check became stricter, for display only. */
+export type PartInfo = { when: string; summary: string; session: string | null; grade?: "usable" | "poor"; verdict?: string; judged?: "again" };
 export type Paper = "letter" | "a4";
 
 export type SetupCalibration = {

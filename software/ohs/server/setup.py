@@ -146,12 +146,15 @@ def kept_verdict(verdict: str | None, advice: Any = ()) -> str:
     return text
 
 
-def saved_below_words(kind: str, grade: str, verdict: str | None) -> str:
+def saved_below_words(kind: str, grade: str, verdict: str | None, again: bool = False) -> str:
     """The checklist row of a step saved below good with Save anyway: "Saved as poor: <what the step's verdict says>
     Do the Lasers step again." (poor: the one instruction), "Saved as usable: <what it says>" (usable: it works, no
-    instruction)."""
+    instruction). ``again``: the grade is today's check of a step saved before it, not the one it was saved with."""
     text = kept_verdict(verdict)
-    out = f"Saved as {grade}" + (f": {text}" if text else ".")
+    if again:
+        out = f"Judged again with today's stricter check: {grade}." + (f" {text}" if text else "")
+    else:
+        out = f"Saved as {grade}" + (f": {text}" if text else ".")
     if grade == "poor":
         out += f" Do the {STEP_TITLES.get(kind, kind)} step again."
     return out
@@ -316,6 +319,8 @@ class SetupManager:
         # whether a calibration's laser sheets can correct the height between the cameras (mends_rows), by its content:
         # /api/setup is polled and the answer builds a full-resolution rectifier
         self._sheets_see_height: tuple[str, bool] | None = None
+        # the saved lasers judged as the step judges today (_judged), by the calibration's content, for the same reason
+        self._laser_judgement: tuple[tuple, dict | None] | None = None
 
     # ------------------------------------------------------------------ targets
     def target(self) -> str:
@@ -388,6 +393,7 @@ class SetupManager:
         if calib is not None:
             have = {"stereo": True, "lasers": bool(lasers), "imu": calib.imu is not None}
             parts = {k: (sec["parts"].get(k) if have[k] else None) for k in PARTS}
+            parts["lasers"] = self._judged(target, calib, parts["lasers"], modified)
         cal = {
             "path": str(path), "exists": exists, "modified": modified,
             "image_size": [int(v) for v in calib.stereo.image_size] if calib is not None else None,
@@ -411,6 +417,35 @@ class SetupManager:
             "last_check": self._last_check(sec.get("last_check"), mends),
             "calibration_health": self._health(sec, calib, cal, mends),
         }
+
+    def _judged(self, target: str, calib: Any, info: dict | None, modified: str | None = None) -> dict | None:
+        """The lasers' record with today's judgement of the views they were solved from, when that is worse than what it
+        was saved as (``grade``, ``verdict``, ``judged``: "again"); else ``info`` itself. For display: neither the
+        record nor the calibration nor the recording is changed."""
+        if calib is None or not calib.lasers:
+            return info
+        import dataclasses
+
+        from ohs.calib import health
+        from ohs.server import calib_carry
+
+        base = (self.st.sim_dir if target == "sim" else self.st.cfg.paths.scans_path) / "calibration"
+        turned = bool(getattr(getattr(self.st.cfg, "camera", None), "upside_down", False))
+        key = (str(base), turned, health.calibration_key(dataclasses.replace(calib, id=None)))
+        if self._laser_judgement is None or self._laser_judgement[0] != key:
+            try:
+                r = calib_carry.judge_lasers(base, calib, turned)
+            except Exception:  # a display must never cost the setup state
+                log.exception("judging the saved laser calibration again failed")
+                r = None
+            self._laser_judgement = (key, r)
+        r = self._laser_judgement[1]
+        rank = {"usable": 1, "poor": 2}
+        if r is None or rank.get(r["grade"], 0) <= rank.get((info or {}).get("grade"), 0):
+            return info
+        when = ((calib.steps or {}).get("lasers") or {}).get("created") or calib.created or modified
+        kept = info or {"when": when, "summary": "Laser lines calibrated", "session": None}
+        return {**kept, "grade": r["grade"], "verdict": kept_verdict(r["verdict"], r["advice"]), "judged": "again"}
 
     def mends_rows(self, calib: Any) -> bool:
         """Whether Make mesh can correct a left/right height mismatch now: ``[process] self_calibrate`` on (off when not
@@ -460,9 +495,10 @@ class SetupManager:
         # a step saved below good with Save anyway (record_part): poor is "Check recommended" for its part
         grades = {HEALTH_PART[k]: info["grade"] for k, info in cal["parts"].items()
                   if isinstance(info, dict) and info.get("grade") in BELOW_GOOD}
+        again = [HEALTH_PART[k] for k, info in cal["parts"].items() if isinstance(info, dict) and info.get("judged")]
         try:
             return health.status(saved=saved or cal["modified"], launch_check=lc, last_check=sec.get("last_check"),
-                                 scans=scans, mends_rows=mends, saved_grades=grades)
+                                 scans=scans, mends_rows=mends, saved_grades=grades, judged_again=again)
         except Exception as e:  # a status must never cost the setup state
             log.warning("the calibration status could not be made: %s", e, exc_info=True)
             return None
@@ -531,8 +567,8 @@ class SetupManager:
             if grade not in BELOW_GOOD:
                 return step(kind, "done", s, w)
             # usable works: a done row that says so; poor: a warning row with the one instruction
-            return step(kind, "done" if grade == "usable" else "warn", saved_below_words(kind, grade, info.get("verdict")),
-                        w)
+            return step(kind, "done" if grade == "usable" else "warn", saved_below_words(kind, grade, info.get("verdict"),
+                                                                                      bool(info.get("judged"))), w)
 
         if calib is None:
             out.append(step("stereo", "todo", "Calibrate the two cameras with the board (about 5 minutes)"))
@@ -701,8 +737,11 @@ class SetupManager:
         self.store.set_part(target, part, info)
 
     def part_grade(self, target: str, part: str) -> tuple[str | None, str | None]:
-        """``(grade, verdict)`` kept with a saved step below good, else ``(None, None)``."""
+        """``(grade, verdict)`` kept with a saved step below good, else ``(None, None)``; for the lasers today's
+        judgement when it is worse (:meth:`_judged`)."""
         info = self.store.target(target)["parts"].get(part)
+        if part == "lasers":
+            info = self._judged(target, self.load_calibration(target), info)
         if not isinstance(info, dict) or info.get("grade") not in BELOW_GOOD:
             return None, None
         return info["grade"], info.get("verdict")

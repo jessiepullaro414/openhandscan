@@ -980,7 +980,8 @@ class CalibrationSession:
             elif not new:
                 reason = (f"Too close to view {close.index + 1}: move or tilt the board" if close is not None
                           else "Move the board to a new place")
-            elif len(views) >= hi:
+            elif len(views) >= hi and not (self.kind == "lasers"
+                                           and guide.fills_missing_end(d, views, self.lines)):
                 reason = f"Enough views: press {guide.finish_label(self.kind)}"
             elif steady < 1.0:
                 reason = "Hold still"
@@ -2495,6 +2496,8 @@ class CalibrationManager:
                 except Exception:  # never at the cost of the camera calibration: the parts are dropped, as before
                     log.exception("carrying the lasers and the motion sensor over at Save failed: they are dropped")
                     carried = None
+            # what the parts carried over were saved at, or are judged at today: asked while their file is still there
+            kept_grade = {p: st.setup.part_grade(s.target, p) for p in ("lasers", "imu")} if s.kind == "stereo" else {}
             try:
                 backup = capture.save_calibration(new, path)
             except OSError as e:
@@ -2518,7 +2521,7 @@ class CalibrationManager:
                         if p.get("how") == "resolved":  # worked out again: the carry's own grade and words
                             grade, verdict = p.get("grade_after"), calib_carry.words(p)
                         else:  # the same planes or motion sensor moved over: the grade it was saved at
-                            grade, verdict = st.setup.part_grade(s.target, part)
+                            grade, verdict = kept_grade[part]
                         st.setup.record_part(s.target, part, calib_carry.summary(p), s.id, grade=grade,
                                              verdict=verdict)
             s.mark_saved({"path": str(path), "backup": str(backup) if backup is not None else None, "notes": notes})

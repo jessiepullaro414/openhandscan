@@ -93,7 +93,7 @@ import numpy as np
 
 from ..geometry import fit_plane, fit_plane_ransac, pixels_to_rays, ray_plane_intersect, rotation_angle_deg
 from ..types import LaserPlane
-from ..vision.laser import LINE_NAMES, is_line_name, line_family
+from ..vision.laser import LINE_NAMES, is_line_name, line_family, measuring_camera
 from .board import (
     CharucoPageLayout,
     CharucoSpec,
@@ -112,6 +112,8 @@ __all__ = [
     "check_laser_planes",
     "fit_checks",
     "depth_error_mm",
+    "mark_residuals",
+    "ray_miss_mm",
     "family_points",
     "family_labels",
     "points_by_laser",
@@ -154,6 +156,13 @@ CHECK_VIEW_INLIERS = 0.5  # ... and under this share of them on the plane was re
 #: one view out) is over this (mm). On the stored fits: 2026-12-15's horizontal_2 0.97 (about 1.2 mm off in scans),
 #: its vertical lasers 0.38 and 0.47
 CHECK_DEPTH_MM = 0.8
+#: ... or a view left out of the fit is typically (median over the views) missed by more than this along the measuring
+#: ray (mm, _left_out): the same size of depth error as CHECK_DEPTH_MM. Stored fits of sheets that can measure (seven
+#: recordings, 12-13 to 12-17): 0.08 to 0.71 for eleven of them, 0.82 to 1.95 for the other eleven; the simulator 0.01 to 0.10
+CHECK_LEFT_OUT_MM = 0.8
+#: ... or the rms of ALL its points, the ones left out of the fit too (``residuals``), is over this: 2026-12-17 23:46's
+#: horizontal_2 1.72 with 0.19 for the points kept; the stored fits without a stray view at most 0.24
+CHECK_RMS_ALL_MM = 0.30
 #: "views_disagree": at least CHECK_VIEWS_OFF_MIN of a laser's views, and this share (or more) of them (each with
 #: >= MIN_POINTS_PER_OBS points), have under VIEW_OFF_INLIERS of their points on the fitted sheet. Then the views do not
 #: agree on where the sheet is and cannot tell which is right (the Lasers step says so and grades the step poor). The
@@ -183,7 +192,9 @@ class LaserBoardObservation:
     ``region``: default region for :func:`board_points_from_line` (see the module docstring);
     ``page``: layout of the printed page (needed for ``"margin"`` / ``"both"``); ``margin_mm``:
     clearance from the pattern, ink and paper edges used by the margin region. ``lit``: the one
-    laser that was on in this view (None: all of them); see the module docstring.
+    laser that was on in this view (None: all of them); see the module docstring. ``distance_mm``: the
+    board's centre from the camera, as the capture page shows it (None: not known). ``baseline_mm``: the
+    distance between the rectified cameras the view was taken with (None: not known).
     """
 
     T_cb: np.ndarray
@@ -195,6 +206,8 @@ class LaserBoardObservation:
     page: CharucoPageLayout | None = None
     margin_mm: float = 5.0
     lit: str | None = None
+    distance_mm: float | None = None
+    baseline_mm: float | None = None
 
 
 def _check_region(region: str) -> str:
@@ -244,7 +257,10 @@ def make_observation(
     kept = err <= max(1.0, 4.0 * float(np.median(err)))  # same rule as the pose estimator's outlier step
     rms = float(np.sqrt(np.mean(err[kept] ** 2)))
     lines = {str(k): np.asarray(v, dtype=np.float64).reshape(-1, 2) for k, v in line_uv.items()}
-    return LaserBoardObservation(T_cb, polygon, lines, int(len(ids)), rms, region, page, float(margin_mm))
+    w, h = spec.size_mm
+    dist = float(np.linalg.norm(T_cb[:3, :3] @ np.array([w / 2, h / 2, 0.0]) + T_cb[:3, 3]))
+    return LaserBoardObservation(T_cb, polygon, lines, int(len(ids)), rms, region, page, float(margin_mm),
+                                 distance_mm=dist)
 
 
 def _inside_convex_polygon(uv: np.ndarray, poly: np.ndarray) -> np.ndarray:
@@ -409,7 +425,7 @@ def _spread(P: np.ndarray) -> np.ndarray:
 
 
 def _fit_one(name: str, per_obs: list[tuple[int, np.ndarray]], observations: Sequence[LaserBoardObservation],
-             thresh: float) -> tuple[LaserPlane | None, dict]:
+             thresh: float, baseline_mm: float | None = None) -> tuple[LaserPlane | None, dict]:
     used = [(i, P) for i, P in per_obs if len(P) >= MIN_POINTS_PER_OBS]
     n_points = int(sum(len(P) for _, P in used))
     entry: dict = {"ok": False, "degenerate": False, "n_observations": len(used), "n_points": n_points}
@@ -444,6 +460,8 @@ def _fit_one(name: str, per_obs: list[tuple[int, np.ndarray]], observations: Seq
         counts.append(int(m.sum()))
         per_obs_rep.append({"index": int(i), "n_points": int(len(Pi)), "n_inliers": int(m.sum()),
                             "rms_mm": float(np.sqrt(np.mean((Pi[m] @ n + d) ** 2))) if m.any() else None})
+        if observations[i].distance_mm is not None:
+            per_obs_rep[-1]["distance_mm"] = round(float(observations[i].distance_mm), 1)
     n_obs_inl = int(sum(c >= MIN_POINTS_PER_OBS for c in counts))
     entry.update(per_observation=per_obs_rep, inlier_spread_mm=[float(s) for s in spread_in])
     if n_obs_inl < MIN_OBSERVATIONS or spread_in[1] < MIN_SPREAD_MM:
@@ -472,7 +490,41 @@ def _fit_one(name: str, per_obs: list[tuple[int, np.ndarray]], observations: Seq
         **_view_spread(used, mask, plane),
         **_views_off(used, per_obs_rep, plane, thresh),
     )
+    if baseline_mm is not None:
+        entry["left_out_mm"] = _left_out(used, mask, plane, float(baseline_mm))
     return plane, entry
+
+
+def ray_miss_mm(P: np.ndarray, n: np.ndarray, d: float, origin: np.ndarray) -> np.ndarray:
+    """How far (mm, signed) along its ray from the camera at ``origin`` each point (N, 3) lies from the sheet ``(n, d)``:
+    what a scan point there would be off by."""
+    r = np.asarray(P, dtype=np.float64) - origin
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return -(r @ n + float(origin @ n) + d) / (r @ n) * np.linalg.norm(r, axis=1)
+
+
+def _left_out(used: list[tuple[int, np.ndarray]], mask: np.ndarray, plane: LaserPlane, baseline_mm: float) -> dict | None:
+    """Each view left out of the fit in turn: how far its points (all of them, those off the sheet too) lie from the sheet
+    of the others' inliers, along the rays of the measuring camera (median over the view). ``median`` and ``worst`` over
+    the views (mm), ``worst_index`` (observation) and ``views``; None when fewer than :data:`DEPTH_MIN_VIEWS` views
+    keep points on the sheet: with so few the fit cannot be checked against itself."""
+    parts, off = [], 0
+    for i, Pi in used:
+        parts.append((i, Pi, Pi[mask[off: off + len(Pi)]]))
+        off += len(Pi)
+    if sum(len(Q) >= MIN_POINTS_PER_OBS for _, _, Q in parts) < DEPTH_MIN_VIEWS:
+        return None
+    right = measuring_camera(plane, baseline_mm) == "right"
+    origin = np.array([baseline_mm, 0.0, 0.0]) if right else np.zeros(3)
+    misses = []
+    for k, (i, Pi, _) in enumerate(parts):
+        n, d, _ = fit_plane(np.vstack([Q for j, (_, _, Q) in enumerate(parts) if j != k]))
+        misses.append((abs(float(np.median(ray_miss_mm(Pi, np.asarray(n, dtype=np.float64), float(d), origin)))), i))
+    if not all(math.isfinite(m) for m, _ in misses):
+        return None
+    worst, at = max(misses)
+    return {"median": round(float(np.median([m for m, _ in misses])), 3), "worst": round(worst, 3),
+            "worst_index": int(at), "views": len(misses)}
 
 
 def _views_off(used: list[tuple[int, np.ndarray]], per_obs_rep: list[dict], plane: LaserPlane, thresh: float) -> dict:
@@ -592,10 +644,12 @@ def depth_error_mm(normal: Any, d: float, planes: Sequence[Any] | None, K: np.nd
 def fit_checks(report: dict, camera: tuple[np.ndarray, tuple[int, int], float] | None = None) -> list[str]:
     """X4r-11 3b: mark each fitted laser of a :func:`fit_laser_planes` report whose fit is clearly worse than a good
     one's: ``report["lasers"][name]["check"] = {"recommended": bool, "why": [...]}`` (``why``: ``"rms"``,
-    ``"rms_vs_others"``, ``"inliers"``, ``"views_rejected"``, ``"views_disagree"``, ``"depth"``; the CHECK_* constants;
+    ``"rms_vs_others"``, ``"rms_all"`` (every point, from ``report["residuals"]``), ``"inliers"``, ``"views_rejected"``,
+    ``"views_disagree"``, ``"left_out"`` (``left_out_mm``), ``"depth"``; the CHECK_* constants;
     ``"views_disagree"``: the step is graded poor, ``ohs.server.calib_results``). With ``camera``
     (``(K, image_size, baseline_mm)``, rectified) each laser also gets ``depth_error_mm`` (:func:`depth_error_mm` at
-    :data:`DEPTH_AT_MM`; None with too few views), and ``"depth"`` over :data:`CHECK_DEPTH_MM`. A sheet that cannot
+    :data:`DEPTH_AT_MM`; None with too few views), and ``"depth"`` over :data:`CHECK_DEPTH_MM` (without ``camera`` a
+    ``depth_error_mm`` the report already has is judged). A sheet that cannot
     measure depth well (its ``sheet`` entry, a short lever) gets neither: it has its own message. Returns the names
     with a check recommended, in the report's order. The planes are not changed."""
     lasers = report.get("lasers") or {}
@@ -613,6 +667,8 @@ def fit_checks(report: dict, camera: tuple[np.ndarray, tuple[int, int], float] |
             why.append("rms")
         elif len(others) >= 2 and rms > max(CHECK_RMS_FLOOR_MM, CHECK_RMS_RATIO * float(np.median(others))):
             why.append("rms_vs_others")
+        elif float(((report.get("residuals") or {}).get(n) or {}).get("rms_mm") or 0.0) > CHECK_RMS_ALL_MM:
+            why.append("rms_all")
         if float(e.get("inlier_fraction", 1.0)) < CHECK_INLIERS:
             why.append("inliers")
         if e.get("views_rejected"):
@@ -620,15 +676,27 @@ def fit_checks(report: dict, camera: tuple[np.ndarray, tuple[int, int], float] |
         if (len(e.get("views_off") or []) >= CHECK_VIEWS_OFF_MIN
                 and float(e.get("views_off_share") or 0.0) >= CHECK_VIEWS_OFF_SHARE):
             why.append("views_disagree")
+        if float((e.get("left_out_mm") or {}).get("median") or 0.0) > CHECK_LEFT_OUT_MM:
+            why.append("left_out")
+        depth = e.get("depth_error_mm")
         if camera is not None:
             depth = depth_error_mm(e.get("normal"), float(e.get("d") or 0.0), e.get("view_planes"), *camera)
             e["depth_error_mm"] = None if depth is None else round(depth, 2)
-            if depth is not None and depth > CHECK_DEPTH_MM:
-                why.append("depth")
+        if depth is not None and depth > CHECK_DEPTH_MM:
+            why.append("depth")
         e["check"] = {"recommended": bool(why), "why": why}
         if why:
             out.append(n)
     return out
+
+
+def mark_residuals(report: dict) -> None:
+    """After :func:`fit_checks`: a laser with a check recommended is not "good" in ``report["residuals"]`` either (that
+    verdict is a median over the points, which a quarter of them off the sheet does not move)."""
+    for n, r in (report.get("residuals") or {}).items():
+        why = (((report.get("lasers") or {}).get(n) or {}).get("check") or {}).get("why") or []
+        if why and r.get("ok"):
+            r.update(ok=False, verdict=f"check recommended: {', '.join(why)}")
 
 
 def fit_laser_planes(
@@ -649,12 +717,14 @@ def fit_laser_planes(
     the plane, rough uncertainties and ``intercept_mm`` (:func:`plane_intercept`).
     ``report["families"][family]`` gives its ``names`` and ``planes_found`` (with several names
     also ``n_points`` and the separated sheets' ``intercepts_mm``). ``report["ok"]`` is True when
-    all requested lasers were fitted.
+    all requested lasers were fitted. With the observations' ``baseline_mm`` each laser also gets ``left_out_mm``, how
+    far a view left out of its fit is missed along the measuring ray (:func:`_left_out`).
     """
     K = np.asarray(K, dtype=np.float64)
     if region is not None:
         _check_region(region)
     names = tuple(names)
+    baseline_mm = next((o.baseline_mm for o in observations if o.baseline_mm is not None), None)
     planes: dict[str, LaserPlane] = {}
     used = sorted({o.region for o in observations}) if region is None else [region]
     report: dict = {"n_observations": len(observations), "region": "+".join(used) if used else region,
@@ -673,7 +743,7 @@ def fit_laser_planes(
                 if fam in LINE_NAMES and name != fam and not any(len(P) for _, P in per_obs):
                     # a laser of the family under another name: the family's pixels are its line
                     per_obs = [(i, family_points(observations[i], K, fam, region)) for i in use]
-                group[name] = _fit_one(name, per_obs, observations, ransac_thresh_mm)
+                group[name] = _fit_one(name, per_obs, observations, ransac_thresh_mm, baseline_mm)
             renamed: dict[str, str] = {}
             if lit_each:
                 _refuse_coinciding(fam, group)
@@ -686,7 +756,7 @@ def fit_laser_planes(
                 if renamed:
                     report["families"][fam]["renamed"] = renamed
         else:
-            group = _fit_family(fam, fam_names, observations, K, region, ransac_thresh_mm, report)
+            group = _fit_family(fam, fam_names, observations, K, region, ransac_thresh_mm, report, baseline_mm)
         for name, (plane, entry) in group.items():
             if plane is not None and fam in LINE_NAMES:
                 entry["intercept_mm"] = plane_intercept(plane, fam)
@@ -768,7 +838,7 @@ def _name_by_geometry(fam: str, names: Sequence[str], group: dict[str, tuple[Las
 
 
 def _fit_family(fam: str, names: Sequence[str], observations: Sequence[LaserBoardObservation], K: np.ndarray,
-                region: str | None, thresh: float, report: dict) -> dict[str, tuple[LaserPlane | None, dict]]:
+                region: str | None, thresh: float, report: dict, baseline_mm: float | None = None) -> dict[str, tuple[LaserPlane | None, dict]]:
     """Separate, name and fit the sheets of a family with several lasers (module docstring)."""
     per_obs = [(i, family_points(o, K, fam, region)) for i, o in enumerate(observations)]
     sheets: list[tuple[np.ndarray, float]] = []
@@ -802,7 +872,8 @@ def _fit_family(fam: str, names: Sequence[str], observations: Sequence[LaserBoar
     fam_rep["intercepts_mm"] = [plane_intercept(s, fam) for s in sheets]
     labels = [family_labels(P, sheets, FAMILY_CLEAR_MM) for _, P in per_obs]
     fam_rep["n_points_near_other_sheet"] = int(sum((lab < 0).sum() for lab in labels))
-    return {name: _fit_one(name, [(i, P[lab == j]) for (i, P), lab in zip(per_obs, labels)], observations, thresh)
+    return {name: _fit_one(name, [(i, P[lab == j]) for (i, P), lab in zip(per_obs, labels)], observations, thresh,
+                           baseline_mm)
             for j, name in enumerate(names)}
 
 

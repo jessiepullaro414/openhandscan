@@ -306,7 +306,9 @@ The laser calibration finds where each laser line lies, so its points can be mea
 2. Hold the board so every laser line crosses the white paper around the squares (the margin). Lines on the black and white squares are not used.
 3. Take two views near (about 200 mm, 8 in) and two far (about 420 mm, 16 in), each at a different tilt, and one in between. The near and far views are what makes the depth right: with views at one distance only, a small error in a laser's tilt does not show.
 4. **Views per laser** in the side panel lists each laser with its views near, in the middle and far, and after 4 views with its line how far off its depth may be. Nothing there stops you: it shows which laser would gain from another view.
-5. At 5 to 10 views, press Enter.
+5. At 5 to 10 views, press Enter. At 10 views the line at the top still names a near or far view that is missing, and a view there is taken by itself.
+
+The result is **Good** only when every laser was seen near and far and its views agree. If one end is missing it says **Not enough views yet**: press **Add more views** and take the view it asks for, or save it anyway. Lasers calibrated with an older version are judged again when Setup opens. If it says **Judged again with today's stricter check: poor**, do the Lasers step again. You can still scan until then.
 
 Close up, the board may sit anywhere in the picture. If a laser line misses the white margin there, tilt the board a little.
 
