@@ -31,7 +31,7 @@ def from_recording(rec, cal, rows):
                 if n not in names: names.append(n)
                 P.append((np.asarray(q, float) @ r[3][:3, :3].T + r[3][:3, 3]).astype(np.float32)); F.append(np.full(len(q), len(t))); L.append(np.full(len(q), names.index(n), np.uint8))
         t.append(r[1])
-    return np.concatenate(P), np.concatenate(F), np.array(t), np.concatenate(L)
+    return np.concatenate(P), np.concatenate(F), np.array(t), np.concatenate(L), names
 
 
 def words(r):
@@ -46,16 +46,16 @@ if __name__ == "__main__":
     scan, out = Path(sys.argv[1]), Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True); tr = scan / "process/track"
     rows = pg._as_rows(tr / "trajectory.csv"); cal = scan_calibration(json.loads((tr / "report.json").read_bytes()), scan / "recording")
     if (tr / "laser_lines.npz").is_file():
-        with np.load(tr / "laser_lines.npz") as z: P, F, t, L = z["points"], z["frame"], z["frame_time"], z["laser"]
+        with np.load(tr / "laser_lines.npz") as z: P, F, t, L, names = z["points"], z["frame"], z["frame_time"], z["laser"], [str(n) for n in z["names"]]
     else:
-        P, F, t, L = from_recording(scan / "recording", cal, rows)
-    print(f"{scan.name}: {len(rows)} frames, {rows[-1][1] - rows[0][1]:.0f} s, {len(P)} laser points", flush=True)
+        P, F, t, L, names = from_recording(scan / "recording", cal, rows)
+    print(f"{scan.name}: {len(rows)} frames, {rows[-1][1] - rows[0][1]:.0f} s, {len(P)} laser points, measured by the right camera: {[names[i] for i in J.measuring_eyes(cal, names)]}", flush=True)
     runs = []
     for name, p in (("today", pg.StraightenParams()), ("stretch", pg.stretch_params())):
         ctx = {}; t0 = time.time(); po, r = pg._straighten_loops(scan / "recording", cal, rows, params=p, ctx=ctx); runs.append((po, r, ctx.get("loops")))
         print(f"{name}: {r['reason']}, {r['loops_accepted']} places kept of {r['loop_candidates']}, moved up to {r['correction_mm']:.1f} mm, drift scale {r.get('drift_scale')}, {time.time() - t0:.0f} s", flush=True)
     today, stretch = runs[0][0], runs[1][0]; start, places, scale = J.starting_point(*runs); half = J.fold_of(F, t, J.JointParams().fold_s)
-    kw = dict(laser=L, drift_scale=scale); res = {}; paths = {"today": today, "stretch": stretch}
+    kw = dict(laser=L, drift_scale=scale, eyes=J.measuring_eyes(cal, names)); res = {}; paths = {"today": today, "stretch": stretch}
     parts = []
     for name, seen in (("fitted to half A", half == 0), ("fitted to half B", half == 1), ("every point", None)):
         new, fit = J.joint_align(P, F, t, rows, start, places, use=seen, **kw); res[name] = {"fit": fit}; parts.append({**paths, "joint": new})

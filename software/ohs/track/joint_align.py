@@ -32,7 +32,8 @@ The terms (:func:`joint_align`)
    (``sheets="offset"``), whose effect is along each point's line of sight. On a made-up scan with one sheet 0.3 deg /
    0.5 mm off, the true path then stays within 0.06 mm; with pairs within one sheet only (``"same"``) or all pairs and
    no unknown (``"all"``) it bends by 0.5 mm, since one sheet's own error changes with the height and the tilt it is
-   seen at. The planes found are in the report and are not given back as a calibration.
+   seen at. The planes found are in the report and are not given back as a calibration: a wrong angle between the cameras,
+   or a line whose middle is pulled where metal leans, looks the same as sheets that are off.
 
 The check (:func:`choose_joint`)
 --------------------------------
@@ -62,7 +63,7 @@ from ohs.track import posegraph as pg
 from ohs.track.posegraph import TrajectoryRow
 
 __all__ = ["JointParams", "Place", "depth_places", "starting_point", "joint_align", "choose_joint",
-           "depth_say", "judge", "judge_unseen", "fold_of", "usable_lines", "straighten_with_lasers", "NOT_TAKEN", "TOO_FEW", "COULD_NOT_TRY"]
+           "depth_say", "judge", "judge_unseen", "fold_of", "usable_lines", "measuring_eyes", "straighten_with_lasers", "NOT_TAKEN", "TOO_FEW", "COULD_NOT_TRY"]
 
 log = logging.getLogger(__name__)
 
@@ -100,6 +101,7 @@ class JointParams:
     sheets: str = "offset"
     sheet_mm: float = 0.5  # a sheet's plane: how far off it may be ...
     sheet_deg: float = 0.3  # ... and how tilted (one sigma)
+    common_mm: float = 3.0  # z0..z2: one sigma of the common error at 250 mm
     # tracking and places
     drift_mm_per_frame: float = 0.1
     drift_deg_per_frame: float = 0.025
@@ -113,8 +115,8 @@ class JointParams:
     fold_s: float = 2.0
 
     def __post_init__(self) -> None:
-        if self.sheets not in ("offset", "same", "all"):
-            raise ValueError(f"sheets must be offset, same or all, got {self.sheets!r}")
+        if self.sheets not in ("offset", "same", "all", "z0", "z1", "z2"):  # z0..z2: one error common to all sheets, growing as that power of Z
+            raise ValueError(f"sheets must be offset, same, all, z0, z1 or z2, got {self.sheets!r}")
 
 
 @dataclass(frozen=True)
@@ -335,14 +337,15 @@ def _sheet_planes(P: np.ndarray, sheet: np.ndarray) -> dict[int, tuple[np.ndarra
 def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: Sequence[TrajectoryRow],
                 start: Mapping[int, np.ndarray], places: Sequence[Place], *, laser: np.ndarray | None = None,
                 drift_scale: float = 1.0, params: JointParams | None = None, use: np.ndarray | None = None,
-                check: Callable[[], None] | None = None,
+                check: Callable[[], None] | None = None, eyes: Mapping[int, np.ndarray] | None = None,
                 progress: Callable[[float], None] | None = None) -> tuple[dict[int, np.ndarray], dict]:
     """The joint solve (module docstring): ``(poses, report)``, ``T_wc`` of every tracked frame.
 
     ``points`` (N,3): laser points in the world as the tracked path ``rows`` placed them, ``frame``, ``times``, ``laser``
     as :class:`~ohs.track.path_choice.LaserJudge` takes them; ``use``: the points the solve may see (None: all);
     ``start``: the path to start from; ``places``: :func:`depth_places` of today's and the second way's run;
-    ``drift_scale``: how much more than the usual the tracking drifted (the pose graph's report). With too few matches
+    ``drift_scale``: how much more than the usual the tracking drifted (the pose graph's report); ``eyes``: for each value of
+    ``laser`` where the camera that measured it sits, in the points' own frame (None: at its origin). With too few matches
     ``start`` comes back as it is (``report["reason"]`` ``few_points``). ``progress``: the share done, 0 to 1."""
     p = params or JointParams()
     check = check or (lambda: None)
@@ -392,12 +395,18 @@ def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: 
     if len(keep) > p.max_points:
         keep = keep[np.sort(np.random.default_rng(0).choice(len(keep), p.max_points, replace=False))]
     Pc, sheet, rr = Pc[keep], sheet[keep], rr[keep]
-    ray = Pc / np.linalg.norm(Pc, axis=1, keepdims=True)
+    ray = Pc - (0.0 if eyes is None else np.stack([np.asarray(eyes.get(s, np.zeros(3)), float) for s in sorted(planes)])[np.searchsorted(sorted(planes), sheet)])
+    ray = ray / np.linalg.norm(ray, axis=1, keepdims=True)
     las = _Lasers(Pc, rr, rt[rr], sheet, ray, p)
     names = sorted(planes)
     col = np.searchsorted(names, sheet)
-    n_sheet = 3 * len(names) if p.sheets == "offset" else 0
-    if n_sheet:  # the shift along the line of sight by a unit shift and tilts of the sheet's plane (tilts: mm at lever_mm)
+    nq = 3 if p.sheets == "offset" else 1
+    n_sheet = 3 * len(names) if p.sheets == "offset" else int(p.sheets in ("z0", "z1", "z2"))
+    if n_sheet == 1:
+        col = np.zeros_like(col)
+        shift = (Pc[:, 2:] / 250.0) ** int(p.sheets[1])
+        prior_s = np.array([1.0 / p.common_mm ** 2])
+    elif n_sheet:  # the shift along the line of sight by a unit shift and tilts of the sheet's plane (tilts: mm at lever_mm)
         nor = np.stack([planes[s][0] for s in names])[col]
         in_it = np.stack([planes[s][1] for s in names])[col]
         den = np.einsum("ni,ni->n", nor, ray)
@@ -500,8 +509,8 @@ def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: 
             m = np.arange(len(i))
             for sgn, k in ((1.0, i), (-1.0, j)):
                 along = np.einsum("ni,nij,nj->n", n, Rp[rr[k]], ray[k])
-                for q in range(3):
-                    Js[m, 3 * col[k] + q] += sgn * along * shift[k, q]
+                for q in range(nq):
+                    Js[m, nq * col[k] + q] += sgn * along * shift[k, q]
         proj = None
         for it in range(p.inner):
             check()
@@ -562,6 +571,9 @@ def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: 
                     np.add.at(view, (s[:, None, None], six[None, :, None], u[:, None, None], six[None, None, :]), -B)
             view[np.arange(K), :, np.arange(K), :] += Hn
             g[:6 * K] = gn.reshape(-1)
+            if n_sheet and rnd == len(p.reach_mm) - 1 and it == p.inner - 1:  # how well the sheets are known, the path left free
+                hv = _solve(H[6:, 6:], np.eye(dim - 6)[:, 6 * K - 6:])
+                cov = np.full((n_sheet, n_sheet), np.nan) if hv is None else hv[6 * K - 6:]
             step = _solve(H[6:, 6:], -g[6:])
             del H, view
             if step is None:
@@ -587,6 +599,8 @@ def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: 
                places_held=int(np.sum(wp > 0.25)) if len(places) else 0, moved_mm=round(float(moved.max()), 3),
                from_start_mm=round(float(np.linalg.norm(T_new[:, :3, 3] - ref[:, :3, 3], axis=1).max()), 3),
                sheets_off=[[round(float(v), 4) for v in delta[3 * s:3 * s + 3]] for s in range(n_sheet // 3)],
+               common=float(delta[0]) if n_sheet == 1 else None,
+               sheets_cov=cov.tolist() if n_sheet else None,
                sheet_planes={int(s): np.vstack([planes[s][0], planes[s][1]]).round(6).tolist() for s in names},
                seconds=round(time.perf_counter() - clock, 2))
     return {i: T_new[k] for k, i in enumerate(idx)}, rep
@@ -605,6 +619,19 @@ def _solve(H: np.ndarray, b: np.ndarray) -> np.ndarray | None:
 
 
 # --------------------------------------------------------------------------- held out
+def measuring_eyes(calib: Any, names: Sequence[str] | None) -> dict[int, np.ndarray]:
+    """``eyes`` of :func:`joint_align`: the lasers (numbers of ``names``) whose points the right camera measures, with its
+    place in the camera's frame. A sheet that is a little off moves a point along the sight line of the camera that measured
+    it (:func:`ohs.vision.laser.measuring_camera`). Empty without a calibration that says."""
+    from ohs.vision.laser import measuring_camera  # noqa: PLC0415
+
+    lasers, stereo = getattr(calib, "lasers", None), getattr(calib, "stereo", None)
+    if not names or not lasers or stereo is None:
+        return {}
+    base = float(stereo.baseline)
+    return {i: np.array([base, 0.0, 0.0]) for i, n in enumerate(names) if n in lasers and measuring_camera(lasers[n], base) == "right"}
+
+
 def fold_of(frame: np.ndarray, times: np.ndarray, fold_s: float) -> np.ndarray:
     """0 or 1 for every laser point: which of the two alternating sets of ``fold_s`` long pieces its moment is in."""
     t = np.asarray(times, dtype=np.float64)[np.asarray(frame)]
@@ -703,16 +730,17 @@ def choose_joint(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows:
                  today: Mapping[int, np.ndarray], start: Mapping[int, np.ndarray], places: Sequence[Place], *,
                  laser: np.ndarray | None = None, drift_scale: float = 1.0, params: JointParams | None = None,
                  check: Callable[[], None] | None = None, depth: Callable[[Mapping[int, np.ndarray]], dict] | None = None,
-                 always_fit: bool = False, progress: Callable[[float], None] | None = None) -> tuple[dict[int, np.ndarray], dict]:
+                 eyes: Mapping[int, np.ndarray] | None = None, always_fit: bool = False, progress: Callable[[float], None] | None = None) -> tuple[dict[int, np.ndarray], dict]:
     """Today's path or the joint one (module docstring, "The check"): ``(poses, report)``. The report has ``chosen``
     (``today`` / ``joint``), ``reason`` (``nearer``, or why not: the rule's, or the solve's), ``folds`` (the two
     fits), ``unseen`` (the rule's report on the points left out), ``all`` (the finished path on every point), ``depth`` and ``fit``.
     ``depth``: the depth pictures' say on the finished path (:func:`depth_say`): the lasers cannot see a slide along a plate.
+    ``eyes``: :func:`measuring_eyes`.
     ``always_fit``: fit and judge the whole path even when it was refused and put it in the report as ``path`` (a study's);
     the poses returned stay today's. ``progress``: the share done of the fits and the lasers' judgements (:data:`_CHOOSE`)."""
     p = params or JointParams()
     clock = time.perf_counter()
-    kw = dict(laser=laser, drift_scale=drift_scale, params=p, check=check)
+    kw = dict(laser=laser, drift_scale=drift_scale, params=p, check=check, eyes=eyes)
     rep: dict[str, Any] = {"chosen": "today", "reason": "", "folds": [], "unseen": None, "all": None, "depth": None, "fit": None}
     out = {int(i): np.asarray(T) for i, T in today.items()}
     if not len(frame) or not np.isfinite(np.asarray(times)[np.asarray(frame)]).any():
@@ -876,7 +904,7 @@ def _joint_step(rec_path: Any, calib: Any, rows: list[TrajectoryRow], laser: Map
                                             progress=counted(1), cancelled=cancelled, ctx=ctx2)
     start, places, scale = starting_point((today, rep, ctx.get("loops")), (second, srep, ctx2.get("loops")))
     poses, got = choose_joint(points, frame, times, rows, today, start, places, laser=names, drift_scale=scale, params=joint,
-                              check=check, depth=depth_say(rec_path, calib, rows, params, depth_params, check, part(3)),
+                              eyes=measuring_eyes(calib, laser.get("names")), check=check, depth=depth_say(rec_path, calib, rows, params, depth_params, check, part(3)),
                               progress=part(2))
     unseen = got.get("unseen") or {}
     fit.update(chosen=got["chosen"], reason=got["reason"], near_mm=unseen.get("near_mm"), places=len(places),

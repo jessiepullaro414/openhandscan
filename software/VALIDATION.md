@@ -13354,6 +13354,28 @@ under about 2 s that is thrown away inside a 15 s block can pass the laser check
 not see a slide along a plate; only the depth and the tracking hold it. The sheet planes the solve finds are not a calibration (one came out
 2.7 deg off). Try a scan with `python tools/joint_path.py SCAN_DIR OUT_DIR`.
 
+## Can a scan mend its own laser sheets? (study, `tools/sheet_study.py`, 2026-12-24)
+
+The joint fit gives every laser sheet an unknown shift and tilt. On the slow engine scan they come out about 1 mm farther for all four, and
+Refine on points moved by them brought the water pump pulley from 73.74 to 72.44 mm (calipers 72.37); on the whole engine 73.17 -> 71.95,
+on the front 71.71 -> 71.38. **They are not used**, since the fit cannot say what it found. Simulated, truth known (mm):
+
+| wrong | what the fit says of the sheets | pulley 72.37, error before > after |
+|---|---|---|
+| every point 1 mm too near | right to 0.1 | +0.68 > +0.03 |
+| one sheet 0.3 deg / 0.5 mm off | right to 0.2 | +0.51 > -0.10 at worst |
+| sheets right, the line's middle pulled 0.5 px where metal leans | all four 1.0 to 1.1 off, its own doubt 0.1 | -0.27 > +0.43, worse |
+| sheets right, the angle between the cameras 1 px off | all four 0.3 to 0.9 off, its own doubt 0.1 to 0.2 | -0.73 > -0.59 |
+
+With the real tracker, once (161108 followed again with the right camera turned by 1 px): the sheets' moves change by 0.15 to 0.94 mm. The scan's
+self-calibration itself puts a third to a half of such a turn into all sheets and the stereo alike. A rule asking both halves, the fit's doubt,
+unseen points and the two pictures' own reading of the upright lines used the planes on none of six scans (frozen before the last three were seen)
+and in 11 of 70 simulated ones, none of them worse. `horizontal` also bends along its line, -1.5 to -1.7 mm at the ends on two scans.
+
+**Mended on the way:** the sheets `vertical_2` and `horizontal` are measured by the right camera, and the fit moved their points along the
+left one's line of sight (`measuring_eyes`). In simulation that left 0.3 to 0.55 mm on large sheet errors. The path's gain on unseen points hardly
+changes: 161108 0.66 -> 0.45 (before: 0.44), 234955 0.66 -> 0.49 (0.49).
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
