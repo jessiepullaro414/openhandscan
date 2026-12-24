@@ -13450,6 +13450,32 @@ Not shown: real scans (they were to follow only after a pass), fold paths that d
 -2.4 and +1.1 % in four recordings (each +-0.1 to 0.3; the method read a made-up +0.80 % as +0.75 to +0.81). 0.2 % would be needed. A lens 1 % too long
 moves the result by 0.1 to 0.8 %, not enough for this spread; the cause is not known. A fifth recording was cut off by the time limit, two were not run.
 
+## Scraps at a gap's own rim keep it open; three attempts to look past them failed (study, 2026-12-24)
+
+`laser_first.py` does not close a gap when a surface facing away lies behind it, so that a thin part is never skinned over. On the engine scan three
+false holes stay open because of scraps under 15 mm2 that the fusion leaves at the gap's own rim. **The test is unchanged: no way of ignoring such
+scraps passed.** Processor only, made-up scans; the scraps were made by letting the cameras read 10 to 16 mm too deep at half of a gap's rim.
+
+1. A scrap under 20 mm2, all of it within 4 mm of the rim, does not count; the whole new piece must then see nothing else behind it.
+2. As 1, but the scrap only has to begin within 4 mm, and only the way in which it would be a back is looked at.
+3. As 2, but a piece is refused whole only when 10 % of it still sees a back.
+
+| 13 scans with scraps and 3 plates whose back is there in scraps only (mm2) | closed, thick parts | closed, thin parts | closed over 1 mm off | true surface lost |
+|---|---|---|---|---|
+| today | 2567 | 435 | 3.2 | 20.7 |
+| 1 (13 scans) | 2572 | 435 | 3.2 | 20.7 |
+| 2 (13 scans) | 2567 | 435 | 3.2 | 20.7 |
+| 3 | 2895 | 957 | 4.8 | 21.0 |
+
+On 15 plates of 0.5 to 2 mm with the back in scraps, 3 closed gaps on three where today's test closes nothing (allowed: none). Version 1 was then run once
+on 24 scans kept back: 4606 -> 4644 mm2 closed, but 1.4 mm2 more than 1 mm off, all on a 2 mm plate (allowed: not more). So it failed as well.
+
+What was learnt: without the scraps nearly every refusal on the thick parts is gone, but a few tilted triangles at the seam still see the pit's wall,
+and forgiving those forgives a sparse true back too. Size and place of a scrap do not tell the two apart. Stray laser cells that face away refuse
+gaps as well, up to 1939 triangles on an 8 mm part. **Today's test is no guarantee either:** with only 3 to 6 % of the back there it closes 112 and
+233 mm2 on a 1 mm plate and 18 and 170 on a 2 mm one; that surface lies where the front truly is (0.01 to 0.04 mm).
+Not run, because the rule before had failed: the piston, the engine scan, the 32 older scans kept back. Not known: how like the engine's scraps these are.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
