@@ -13283,7 +13283,7 @@ slowly in time did not help either. The level lasers' gap to the uprights follow
 engine scans), of different moments 0.37 to 0.94 mm: the camera path is the limit for the lasers too. Uprights alone reach 7
 to 32 % of the mesh's vertices within 1 mm.
 
-## The camera path from tracking, depth and laser lines together (`ohs/track/joint_align.py`, not used by Make mesh yet, 2026-12-23)
+## The camera path from tracking, depth and laser lines together (`[process] straighten_lasers`, off, 2026-12-23)
 
 **Why.** Straighten lines up a scan's passes from depth alone, one frame against another. On bare metal that hardly works: of
 the 48 places it tried on the slow engine scan, 44 had too little depth in one of the two frames. The laser lines of different
@@ -13323,7 +13323,33 @@ before it was run. An independent review then showed that a moment thrown 15 mm 
 now it counts as worse, and each half has a limit of its own. The scan's first and last 2 s, which one half can only guess, make no
 pairs. The last two changes were made with these six scans known; the three engine scans have not been judged with any of it.
 
-**Not known yet:** the engine scans, a mesh made with such a path, caliper sizes, the graphics card, frames in turn. A moment of
+**The three engine scans** (NVIDIA laptop; never judged with any of this before; graphics card):
+
+| scan | unseen points | answer |
+|---|---|---|
+| slow scan ("Scan 3") | 0.72 -> 0.32 | joint, with 21 places from the depth |
+| front | 0.65 -> 0.27 | today's: one 15 s moment 0.3 mm worse; the depth speaks against it (1 of 24 pairs) |
+| whole engine | 0.88 -> 0.37 | today's: 7 of 35 moments refused, 2 of them for distance (+0.4 mm), 5 for lost partners |
+
+On the processor the slow scan's depth gives no place at all, and the fit from the laser lines alone comes out 0.24 mm (median) from the
+other: 0.72 -> 0.32 too. Its one moment with a tracking loss has too few pairs to be judged. The whole engine's lost partners are moments
+where today's path is 3 to 5 mm off: whether they are real partners is open.
+
+**A mesh made with it: the piston stack (161108), `[process] straighten_lasers` off and on, same recording, Radeon 680M.** Circle
+through the plain skirts, calipers one reading each of a slightly oval part:
+
+| | calipers | off | on |
+|---|---|---|---|
+| lower skirt, mesh | 84.70 | 77.60 | 84.09 |
+| lower skirt, laser points | 84.70 | 83.37 | 84.60 |
+| upper skirt, mesh | 83.47 | 82.31 | 84.21 |
+| upper skirt, laser points | 83.47 | 82.49 | 84.47 |
+
+Off, the passes of the lower skirt lie up to 5 mm apart and no circle fits (77 to 89 mm by direction); on, 83.5 to 84.7 mm. The upper
+skirt goes from 1.2 mm too small to 0.7 mm too large. Median distance of the laser points from the mesh after Refine 0.31 -> 0.25 mm. The laser
+crossings (`curve_ba`), which take no part, miss by 0.51 -> 0.31 mm. Straighten took 160 -> 275 s, Make mesh 841 -> 975 s.
+
+**Not known yet:** a mesh of the engine scans and its caliper sizes, frames in turn on a real scan. A moment of
 under about 2 s that is thrown away inside a 15 s block can pass the laser check (a block may lose 15 % of its partners). The lasers do
 not see a slide along a plate; only the depth and the tracking hold it. The sheet planes the solve finds are not a calibration (one came out
 2.7 deg off). Try a scan with `python tools/joint_path.py SCAN_DIR OUT_DIR`.

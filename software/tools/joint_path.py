@@ -3,7 +3,7 @@
 
     python tools/joint_path.py SCAN_DIR OUT_DIR
 
-A study tool: Make mesh does not use the joint path yet. Only reads SCAN_DIR (``recording`` and, in ``process/track``,
+A study tool; Make mesh does the same with ``[process] straighten_lasers``. Only reads SCAN_DIR (``recording`` and, in ``process/track``,
 ``trajectory.csv``, ``report.json`` and ``laser_lines.npz``; without the last the laser points are taken from the recording
 again, every second frame, which takes minutes). Writes ``today.csv``, ``stretch.csv``, ``joint.csv`` and ``result.json`` to
 OUT_DIR. Prints what Straighten found each way; on the points no fit saw (both halves together) and on all points the verdict

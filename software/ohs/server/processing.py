@@ -211,6 +211,8 @@ FINE_WALLS_DISK_MARGIN_MB = 2048.0
 #: passed over (the percentage jumps ahead, never back: Straighten saves its mesh at 0.96; before, the first fuse
 #: started below the loop search's end)
 STRAIGHTEN_SPANS = {"loops": (0.0, 0.1), "fuse": (0.1, 0.45), "crossings": (0.45, 0.75), "fuse2": (0.75, 0.95)}
+#: ... when the camera path is fitted to the laser lines too, which takes about as long as the rest together
+STRAIGHTEN_SPANS_LASERS = {"loops": (0.0, 0.5), "fuse": (0.5, 0.72), "crossings": (0.72, 0.87), "fuse2": (0.87, 0.95)}
 
 #: what the busy line says while a job of each kind runs
 _BUSY = {"process_scan": "Making the mesh…", "process_track": "Following the camera…",
@@ -814,15 +816,16 @@ def stage_params(cfg: Any, mode: str, quality: str, width: int, voxel_mm: float 
 
 
 def straighten_looped(rep: dict | None, poses: dict | None) -> tuple[bool, int]:
-    """``(looped, loops)`` of a :func:`ohs.track.posegraph.straighten_trajectory` report: whether its loops or the tags
-    in view (ENGINE_PLAN X8) changed the poses (then Straighten fuses at them, and that mesh is the laser crossings'
+    """``(looped, loops)`` of a :func:`ohs.track.posegraph.straighten_trajectory` report: whether its loops, the tags
+    in view (ENGINE_PLAN X8) or the laser lines (``ohs.track.joint_align``) changed the poses (then Straighten fuses at them, and that mesh is the laser crossings'
     reference), and how many loops it closed."""
     rep = rep or {}
     loops = rep.get("loops_accepted")
     if not isinstance(loops, int):
         loops = len(rep.get("loops") or [])
     tags = bool((rep.get("tags") or {}).get("acted"))
-    return bool((loops or tags) and poses and rep.get("changed") is not False), loops
+    lasers = (rep.get("laser_fit") or {}).get("chosen") == "joint"  # the path fitted to the laser lines too
+    return bool((loops or tags or lasers) and poses and rep.get("changed") is not False), loops
 
 
 def straighten_tags_used(rep: dict | None) -> int | None:
@@ -866,6 +869,19 @@ def crossings_after_tags(rep: dict | None) -> dict | None:
     if not isinstance(tg, dict) or not tg.get("acted"):
         return None
     return {"changed": False, "reason": "tags_held", "verdict": TAGS_HELD_CROSSINGS, "warning": None}
+
+
+def straighten_lasers(track_dir: Path) -> dict | None:
+    """The laser points for :func:`ohs.track.joint_align.straighten_with_lasers`: Follow the camera's raw points per laser
+    frame with their times, as its path placed them. None: none kept, or they cannot be read (then Straighten runs as
+    without lasers). ``tools/scorecard.py`` (``_app_straighten``) asks here too."""
+    from ohs.track.fusion import load_laser_lines
+
+    lines, why = load_laser_lines(track_dir / LASER_LINES, track_dir / "laser_points.ply")
+    if lines is None:
+        log.info("straighten: no laser points to fit the camera path to (%s)", why)
+        return None
+    return lines
 
 
 def refine_changes(rep: dict) -> bool:
@@ -2886,9 +2902,18 @@ class ProcessManager:
             try:
                 sparams = StraightenParams(tags=bool(getattr(self.st.cfg.process, "straighten_tags",
                                                              StraightenParams.tags)))  # ENGINE_PLAN X8 step 2
-                poses, rep = straighten_trajectory(sp.recording_dir, calib, traj, params=sparams,
-                                                   progress=_straighten_progress(prog.sub(*STRAIGHTEN_SPANS["loops"])),
-                                                   cancelled=lambda: ctx.cancelled)
+                lasers = (straighten_lasers(sp.dir / "track")
+                          if getattr(self.st.cfg.process, "straighten_lasers", False) else None)
+                spans = STRAIGHTEN_SPANS if lasers is None else STRAIGHTEN_SPANS_LASERS
+                kw = dict(params=sparams, progress=_straighten_progress(prog.sub(*spans["loops"])),
+                          cancelled=lambda: ctx.cancelled)
+                if lasers is None:
+                    poses, rep = straighten_trajectory(sp.recording_dir, calib, traj, **kw)
+                else:  # the camera path is fitted to the laser lines too; it is used when unseen lines say it is better
+                    from ohs.track.joint_align import straighten_with_lasers
+
+                    poses, rep = straighten_with_lasers(sp.recording_dir, calib, traj, lasers, **kw)
+                lasers = None  # hundreds of MB on a long scan
             except (JobCancelled, InterruptedError):
                 raise
             except Exception as e:
@@ -2907,7 +2932,7 @@ class ProcessManager:
             quality, voxel = quality_or_none(track.get("quality")) or "standard", track.get("voxel_mm")
             report: dict = {}
             if looped:  # the loops' fuse is also the reference surface for the laser crossings
-                report = self._fuse_into(ctx, sp, "straighten", prog.sub(*STRAIGHTEN_SPANS["fuse"]), quality=quality,
+                report = self._fuse_into(ctx, sp, "straighten", prog.sub(*spans["fuse"]), quality=quality,
                                          voxel_mm=voxel,
                                          poses=poses, into=nxt.name, st_rep=_json_copy(rep))
                 ref_dir, cur = nxt, dict(poses)
@@ -2925,7 +2950,7 @@ class ProcessManager:
                     rows_cur = [(i, t, True, cur[i]) for i, t, ok, _ in traj if ok and i in cur]
                     new_poses, crep = laser_curve_adjustment(
                         sp.recording_dir, calib, rows_cur, reference=(Vr, Fr), cancelled=lambda: ctx.cancelled,
-                        progress=lambda f, m: prog(_span(STRAIGHTEN_SPANS["crossings"], f), f"Laser crossings: {m}"),
+                        progress=lambda f, m: prog(_span(spans["crossings"], f), f"Laser crossings: {m}"),
                         **_in_turn_gap(sp.dir / "track" / "report.json"))
             except (JobCancelled, InterruptedError):
                 raise
@@ -2954,7 +2979,7 @@ class ProcessManager:
                                 correction_mm=0.0, correction_deg=0.0, crossings=None, tags=None)
                 return msg
             if adjusted:
-                report = self._fuse_into(ctx, sp, "straighten", prog.sub(*STRAIGHTEN_SPANS["fuse2"]), quality=quality,
+                report = self._fuse_into(ctx, sp, "straighten", prog.sub(*spans["fuse2"]), quality=quality,
                                          voxel_mm=voxel,
                                          poses=new_poses, into=nxt.name, st_rep=_json_copy(rep))
                 track_poses = {i: T for i, _, ok, T in traj if ok}

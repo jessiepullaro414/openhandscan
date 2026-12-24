@@ -1472,6 +1472,7 @@ def straighten_trajectory(
     depth_params: Any = None,
     progress: Callable[[int, int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    ctx: dict | None = None,
 ) -> tuple[dict[int, np.ndarray], dict]:
     """Close loops in a tracked scan, then hold it to the tags in view (``params.tags``), and return corrected poses
     (see the module docstring and :mod:`ohs.track.tag_anchors`).
@@ -1482,12 +1483,14 @@ def straighten_trajectory(
     ``progress(k, n)`` is called after each step of the loops (the tags' step reports none); ``cancelled()`` is
     polled between steps and ``InterruptedError`` raised when it returns true.
 
+    ``ctx``: an empty dictionary to be filled with what the loops' run leaves for a next step (``loops``).
+
     Returns ``(poses, report)``: the corrected ``T_wc`` of every tracked frame (the input poses when nothing is
     changed) and the report described in the module docstring, with ``tags`` (what the tags did). Without tags in view
     (or with ``params.tags`` off) the poses and the report are exactly the loops' (``tags`` apart).
     """
     p = params if params is not None else StraightenParams()
-    ctx: dict[str, Any] = {}
+    ctx = {} if ctx is None else ctx
     poses, report = _straighten_loops(rec_path, calib, trajectory, params=p, depth_params=depth_params, progress=progress,
                                       cancelled=cancelled, ctx=ctx)
     if not p.tags or "rows" not in ctx:

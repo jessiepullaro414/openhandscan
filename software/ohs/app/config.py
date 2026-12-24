@@ -217,6 +217,8 @@ class ProcessConfig:
     fine_walls: bool = False
     # ENGINE_PLAN X8 step 2: Straighten holds the scan to the AprilTags in view (ohs.track.posegraph.StraightenParams.tags)
     straighten_tags: bool = False
+    # Straighten fits the camera path to the laser lines as well (ohs.track.joint_align), used when unseen lines say it is better
+    straighten_lasers: bool = False
     # ENGINE_PLAN X19: an alignment from tags where two scans share little keeps the tags' pose (ohs.align.AlignParams.hold_tags)
     align_hold_tags: bool = False
     # ENGINE_PLAN X16: the viewer's wall-thickness reading from the camera frames (ohs.measure.wall)
@@ -889,6 +891,14 @@ _KEY_DOCS = {
         "table along a long part and across its ends keep the passes from sliding along it. Their printed\n"
         "size need not be known. A tag the others do not confirm is left out and said; a scan without\n"
         "tags comes out exactly as before. Off: as before."
+    ),
+    "process.straighten_lasers": (
+        "Straighten lines up the passes of a scan by the cameras' depth. On bare metal there is often too\n"
+        "little of it. true: the camera path is then also fitted to the scan's laser lines, together with the\n"
+        "tracking and the depth. The result is used only when laser lines that were left out of the fit lie\n"
+        "clearly closer together, at no moment farther apart, and the depth does not speak against it;\n"
+        "otherwise, and without lasers, the mesh is exactly as before. Takes some minutes more on a long scan.\n"
+        "false (the default): depth alone."
     ),
     "board.squares_x": "Chessboard squares, square and marker size (mm) and ArUco dictionary of the board.",
     "board.paper": '"letter" or "a4" (used by `ohs printables`).',

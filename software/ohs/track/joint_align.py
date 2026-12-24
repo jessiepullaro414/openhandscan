@@ -3,7 +3,8 @@
 "Straighten" (:mod:`ohs.track.posegraph`) corrects the tracked path from depth alone. Comparing short stretches of frames
 there (:func:`ohs.track.posegraph.stretch_params`) gives a path that is better nearly everywhere on bare metal, and worse
 at a few moments where the depth had nothing to hold on to. Here the laser points take part in the fit, so that those
-moments are held too, and laser points the fit never saw judge the result. Make mesh does not use it yet.
+moments are held too, and laser points the fit never saw judge the result. Make mesh runs it in its Straighten stage
+(:func:`straighten_with_lasers`) when ``[process] straighten_lasers`` is on.
 
 The unknowns (:func:`_nodes`)
 -----------------------------
@@ -61,11 +62,16 @@ from ohs.track import posegraph as pg
 from ohs.track.posegraph import TrajectoryRow
 
 __all__ = ["JointParams", "Place", "depth_places", "starting_point", "joint_align", "choose_joint",
-           "depth_say", "judge", "judge_unseen", "fold_of"]
+           "depth_say", "judge", "judge_unseen", "fold_of", "straighten_with_lasers", "NOT_TAKEN", "COULD_NOT_TRY"]
 
 log = logging.getLogger(__name__)
 
 _KD_WORKERS = 4
+
+#: added to Straighten's sentence when the joint path was worked out and not taken
+NOT_TAKEN = "Fitting the camera path to the laser lines as well was not clearly better everywhere, so it was not used."
+#: ... and when it failed
+COULD_NOT_TRY = "Fitting the camera path to the laser lines as well could not finish, so it was not used."
 
 
 @dataclass(frozen=True)
@@ -718,3 +724,129 @@ def depth_say(rec_path: Any, calib: Any, rows: Sequence[TrajectoryRow], params: 
         return pg.depth_check(RecordingReader(rec_path), calib, rows, kf, dict(poses), p, depth_params, check)
 
     return say
+
+
+# --------------------------------------------------------------------------- Make mesh's step
+def straighten_with_lasers(
+    rec_path: Any,
+    calib: Any,
+    trajectory: Any,
+    laser: Mapping[str, Any] | None,
+    *,
+    params: pg.StraightenParams | None = None,
+    depth_params: Any = None,
+    joint: JointParams | None = None,
+    progress: Callable[[int, int], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[dict[int, np.ndarray], dict]:
+    """:func:`~ohs.track.posegraph.straighten_trajectory`, and with laser points the joint path when it stands the check.
+
+    ``laser``: what :func:`ohs.track.fusion.load_laser_lines` returns (``points``, ``frame``, ``laser``, ``frame_time``,
+    ``frame_source``) for the tracked path, or None. The other arguments, the poses and the report are
+    ``straighten_trajectory``'s. Without laser points its result comes back as it is. Else the report gets ``laser_fit``:
+    ``chosen`` (``joint`` or ``today``), ``reason`` (:func:`choose_joint`'s, or ``tags``: tags were seen, which hold a scan
+    better than its own shape; ``no_places``: the scan never comes back over an earlier part; ``failed``), ``tried``,
+    ``near_mm`` ([before, after]: median distance of the laser lines of different moments, on points no fit saw), ``places``,
+    the check's numbers and ``seconds``. When the joint path is taken, ``reason``, ``changed``, ``correction_mm``,
+    ``correction_deg``, ``loops_accepted``, ``loops`` and ``verdict`` are its own, and ``laser_fit["other"]`` keeps the
+    first ones; otherwise poses and numbers are today's to the last bit and the verdict gets one more sentence."""
+    usable = (laser is not None and laser.get("frame_time") is not None and len(laser["points"]) > 0
+              and len(np.unique(np.asarray(laser["frame_source"])[laser["frame"]])) == 1)
+    kw = dict(depth_params=depth_params, cancelled=cancelled)
+    if not usable:
+        return pg.straighten_trajectory(rec_path, calib, trajectory, params=params, progress=progress, **kw)
+    last = [0]
+
+    def part(a: float, b: float) -> Callable[[int, int], None] | None:
+        if progress is None:
+            return None
+
+        def report(k: int, n: int) -> None:
+            last[0] = max(last[0], int(1000 * (a + (b - a) * min(1.0, k / max(n, 1)))))
+            progress(last[0], 1000)
+
+        return report
+
+    def check() -> None:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("straightening cancelled")
+
+    rows = pg._as_rows(trajectory)
+    ctx: dict[str, Any] = {}
+    today, rep = pg.straighten_trajectory(rec_path, calib, rows, params=params, progress=part(0.0, 0.1), ctx=ctx, **kw)
+    rep = dict(rep or {})
+    clock = time.perf_counter()
+    fit: dict[str, Any] = {"chosen": "today", "reason": "", "tried": False}
+    poses = today
+    try:
+        poses, rep = _joint_step(rec_path, calib, rows, laser, today, rep, ctx.get("loops"), fit, params, joint, depth_params,
+                                 part, check, cancelled)
+    except InterruptedError:
+        raise
+    except Exception:  # noqa: BLE001 - whatever goes wrong here, today's result stands
+        check()  # a cancel that came out as another error is a cancel
+        log.exception("the joint fit of the camera path failed; Straighten's own result is used")
+        poses = today
+        fit.update(chosen="today", reason="failed")
+        rep["verdict"] = f"{(rep.get('verdict') or '').strip()} {COULD_NOT_TRY}".strip()
+    fit["seconds"] = round(time.perf_counter() - clock, 1)
+    rep["laser_fit"] = fit
+    if progress is not None and last[0] < 1000:
+        progress(1000, 1000)
+    return poses, rep
+
+
+def _joint_step(rec_path: Any, calib: Any, rows: list[TrajectoryRow], laser: Mapping[str, Any], today: dict, rep: dict,
+                loops: Sequence[tuple] | None, fit: dict, params: pg.StraightenParams | None, joint: JointParams | None,
+                depth_params: Any, part: Callable, check: Callable[[], None],
+                cancelled: Callable[[], bool] | None) -> tuple[dict, dict]:
+    """:func:`straighten_with_lasers` after today's path: ``(poses, report)`` to use; fills ``fit``."""
+    if (rep.get("tags") or {}).get("seen"):
+        fit["reason"] = "tags"
+        return today, rep
+    if not rep.get("loop_candidates"):
+        fit["reason"] = "no_places"
+        return today, rep
+    points, frame, times, names = laser["points"], laser["frame"], laser["frame_time"], laser.get("laser")
+    if (why := pc.LaserJudge(points, frame, times, rows, check, names).why):  # the lasers could not say yes
+        fit["reason"] = why
+        return today, rep
+    ctx: dict[str, Any] = {}
+    second, srep = pg.straighten_trajectory(rec_path, calib, rows, params=pg.stretch_params(params), depth_params=depth_params,
+                                            progress=part(0.1, 0.3), cancelled=cancelled, ctx=ctx)
+    start, places, scale = starting_point((today, rep, loops), (second, srep, ctx.get("loops")))
+    step = part(0.3, 1.0)
+    asked = [0]
+
+    def tick() -> None:  # the solves and judgements call this a few hundred times
+        check()
+        asked[0] += 1
+        if step is not None:
+            step(asked[0], asked[0] + 250)
+
+    poses, got = choose_joint(points, frame, times, rows, today, start, places, laser=names, drift_scale=scale, params=joint,
+                              check=tick, depth=depth_say(rec_path, calib, rows, params, depth_params, check))
+    unseen = got.get("unseen") or {}
+    fit.update(chosen=got["chosen"], reason=got["reason"], tried=True, near_mm=unseen.get("near_mm"), places=len(places),
+               second_way={k: srep.get(k) for k in ("reason", "loop_candidates", "loops_accepted", "depth_check")},
+               unseen=got.get("unseen"), all=got.get("all"), depth=got.get("depth"),
+               fit=None if got.get("fit") is None else {k: v for k, v in got["fit"].items() if k != "params"})
+    if got["chosen"] != "joint":
+        rep["verdict"] = f"{(rep.get('verdict') or '').strip()} {NOT_TAKEN}".strip()
+        return today, rep
+    good = [r for r in rows if r[2]]
+    old, new = np.stack([np.asarray(r[3], dtype=np.float64) for r in good]), np.stack([poses[int(r[0])] for r in good])
+    turn = np.degrees(np.linalg.norm(_log(np.swapaxes(old[:, :3, :3], 1, 2) @ new[:, :3, :3]), axis=1))
+    mm = float(np.linalg.norm(new[:, :3, 3] - old[:, :3, 3], axis=1).max())
+    own = ("reason", "changed", "correction_mm", "correction_deg", "loops_accepted", "loops", "verdict")
+    fit["other"] = {k: rep.get(k) for k in own}
+    rep = {**rep, "reason": "straightened", "changed": True, "correction_mm": mm, "correction_deg": float(turn.max()),
+           "loops_accepted": len(places), "loops": [[q.a, q.b] for q in places], "verdict": _words(len(places), unseen["near_mm"], mm)}
+    return poses, rep
+
+
+def _words(places: int, near: Sequence[float], mm: float) -> str:
+    """Straighten's sentence when the joint path was taken."""
+    from_depth = f" and {pg._plural(places, 'place')} where the scan comes back" if places else ""
+    return (f"Fitted the camera path to the laser lines{from_depth}: laser lines of different passes went from {near[0]:.2f} to "
+            f"{near[1]:.2f} mm apart, and the camera moved by up to {mm:.1f} mm.")

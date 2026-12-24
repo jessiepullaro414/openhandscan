@@ -1382,9 +1382,11 @@ def _app_fuse(rec: Path, out: Path, pp, poses: dict) -> None:
 
 def _app_straighten(rec: Path, st: Path, pp, params: dict, info: dict) -> Path:
     """Straighten as ``ProcessManager._do_straighten`` runs it; returns the stage folder of the base mesh after it."""
+    from ohs.app.config import ProcessConfig
     from ohs.calib.selfcal import scan_calibration
     from ohs.server import processing as SP
     from ohs.track.curve_ba import laser_curve_adjustment
+    from ohs.track.joint_align import straighten_with_lasers
     from ohs.track.posegraph import read_trajectory, straighten_trajectory
 
     t = time.perf_counter()
@@ -1393,14 +1395,16 @@ def _app_straighten(rec: Path, st: Path, pp, params: dict, info: dict) -> Path:
     s: dict[str, Any] = {"ran": True}
     info["straighten"] = s
     try:
-        poses, rep = straighten_trajectory(rec, calib, traj)
+        lasers = SP.straighten_lasers(st / "track") if ProcessConfig().straighten_lasers else None
+        poses, rep = straighten_trajectory(rec, calib, traj) if lasers is None else straighten_with_lasers(rec, calib, traj, lasers)
     except Exception as e:  # noqa: BLE001 - the server's stage is skipped, the base stays
         s.update(failed=f"{type(e).__name__}: {e}", looped=False, adjusted=False)
         return st / "track"
     rep = dict(rep or {})
     looped, loops = SP.straighten_looped(rep, poses)
     s.update(loops=int(loops or 0), looped=looped, loop_verdict=rep.get("verdict"),
-             loop_correction_mm=rep.get("correction_mm"), loops_s=round(time.perf_counter() - t, 1))
+             loop_correction_mm=rep.get("correction_mm"), loops_s=round(time.perf_counter() - t, 1),
+             laser_fit={k: (rep.get("laser_fit") or {}).get(k) for k in ("chosen", "reason", "near_mm", "seconds")})
     if looped:  # the loops' fuse is also the reference surface for the laser crossings
         t1 = time.perf_counter()
         _app_fuse(rec, st / "straighten", pp, poses)
