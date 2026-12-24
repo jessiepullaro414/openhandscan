@@ -13399,6 +13399,29 @@ What makes the bad ones poor is "views disagree" (2026-12-20). The left-out miss
 it only recommends a check. **No real recording would be green, before or now**: their views lie at one distance (230 to 360 mm). That a sound
 calibration made by hand comes out green rests on the simulator alone.
 
+## Where the laser lines decide the surface (`ohs/mesh/laser_first.py`, not used by Make mesh yet, 2026-12-24)
+
+A step for after "Refine with lasers": a surface that several moments of laser lines contradict goes to where they saw it, and a gap closes where
+their lines run on across it. Opening skinned-over holes (`cut`) is off. A first version did well on made-up scans, but a review broke it with thin
+ribs, grooves, narrow slots, a plate moved through its own back and a bad stretch of path. Now a moment counts only when what lies round the place
+fits it, breaks in a line keep slots open, and each changed place is judged alone by the half of the time that did not make it.
+Made-up scans with known truth (processor, `cut` on; the other half of them was run once, at the end; mm and mm2):
+
+| | moved | its error before -> after (median / 90 %) | closed | its error | closed wrongly | made worse: against the true part / by both judges | time |
+|---|---|---|---|---|---|---|---|
+| first version, tuned half | 7 896 | 1.79 -> 0.07 / 0.57 | 4 421 | 0.059 | 0.7 | 48 / 36 | 72 s |
+| now, tuned half | 4 965 | 1.85 -> 0.10 / 0.74 | 3 494 | 0.023 | 0.5 | 14 / 0 | 155 s |
+| first version, other half | 15 283 | 1.55 -> 0.06 / 0.40 | 17 283 | 0.041 | 24.1 | 321 / 130 | 150 s |
+| now, other half | 13 895 | 1.66 -> 0.06 / 1.06 | 13 903 | 0.021 | 2.5 | 376 / 18 | 334 s |
+
+The 376 is higher than the first version's 321. Looked into afterwards, most of it is a box whose true model is broken at the floor, and wall feet
+compared with the wall; the second judge (plain distance to the true surface) was added after that number was known, so read both.
+
+The price is that it does less: on the real piston stack 2.0 cm2 moved and 0.65 closed (9.6 and 6.15 before), the lines' distance there 0.87 -> 0.22
+and 0.86 -> 0.20 mm, the skirts' sizes unchanged. Most of what is no longer moved there is an offset the surroundings share: path or mesh, the lines
+cannot tell. 2.3 M triangles and 6.9 M points take 139 s and 2 GB more. Not shown yet: a real scan with known truth, slots and ribs under 0.5 mm, a
+path error that starts inside the place.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

@@ -459,7 +459,8 @@ def _simple_loops(verts: list[int]) -> list[list[int]]:
 
 
 def fill_holes(V: np.ndarray, F: np.ndarray, max_hole_mm: float, *, include_borders: bool = False,
-               progress: Progress | None = None, by_position: bool = False) -> tuple[np.ndarray, np.ndarray]:
+               progress: Progress | None = None, by_position: bool = False,
+               bare_above: int | None = None, among: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Fill every hole whose perimeter is at most ``max_hole_mm`` (see the module docstring).
 
     Outer borders are left open unless ``include_borders`` ("watertight": the edge of a part
@@ -468,6 +469,9 @@ def fill_holes(V: np.ndarray, F: np.ndarray, max_hole_mm: float, *, include_bord
     ``by_position``: the holes are filled on the mesh numbered by position
     (:mod:`ohs.mesh.order`), so the new vertices and faces are the same whatever order the mesh
     lists its vertices and faces in; the input's own vertices and faces stay as they are.
+    ``bare_above``: a hole with more edges than this gets no vertices of its own (step 1 and the edge flips), for a
+    caller that lays the filling itself (:mod:`ohs.mesh.laser_first`). ``among`` (N,) bool: only the holes with one of
+    these vertices on their outline are filled.
     """
     V, F = as_mesh(V, F)
     if len(F) == 0 or not max_hole_mm or max_hole_mm <= 0:
@@ -476,7 +480,8 @@ def fill_holes(V: np.ndarray, F: np.ndarray, max_hole_mm: float, *, include_bord
         from ohs.mesh.order import canonical  # noqa: PLC0415
 
         c = canonical(V, F)
-        Vc, Fc = fill_holes(c.V, c.F, max_hole_mm, include_borders=include_borders, progress=progress)
+        Vc, Fc = fill_holes(c.V, c.F, max_hole_mm, include_borders=include_borders, progress=progress,
+                            bare_above=bare_above, among=None if among is None else np.asarray(among, bool)[c.pv])
         n, m = len(V), len(F)
         Fn = Fc[m:]
         Fn = np.where(Fn < n, c.pv[np.minimum(Fn, n - 1)], Fn)  # the loop's vertices by their input numbers
@@ -484,6 +489,8 @@ def fill_holes(V: np.ndarray, F: np.ndarray, max_hole_mm: float, *, include_bord
     loops, is_border, info = find_holes(V, F)
     cand = [k for k in range(len(loops)) if loops.closed[k] and (include_borders or not is_border[k])
             and loops.perimeter[k] <= float(max_hole_mm) and len(loops.verts(k)) >= 3]
+    if among is not None:
+        cand = [k for k in cand if among[loops.verts(k)].any()]
     if not cand:
         return V.copy(), F.copy()
     et = info["et"]
@@ -542,7 +549,10 @@ def fill_holes(V: np.ndarray, F: np.ndarray, max_hole_mm: float, *, include_bord
                 if tris is None:
                     tris = _ear_clip(P, local_pairs)
             patch = _Patch(P, sigma[g], tris, local_pairs)
-            patch.refine()
+            if bare_above is None or n <= bare_above:
+                patch.refine()
+            else:
+                patch.relax(list(patch.e2t))  # no slivers along the rim
             q = len(patch.pos) - n
             T = np.asarray(patch.tris, dtype=np.int64)
             pos_new = np.asarray(patch.pos[n:], dtype=np.float64).reshape(-1, 3)
