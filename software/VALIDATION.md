@@ -13474,7 +13474,14 @@ What was learnt: without the scraps nearly every refusal on the thick parts is g
 and forgiving those forgives a sparse true back too. Size and place of a scrap do not tell the two apart. Stray laser cells that face away refuse
 gaps as well, up to 1939 triangles on an 8 mm part. **Today's test is no guarantee either:** with only 3 to 6 % of the back there it closes 112 and
 233 mm2 on a 1 mm plate and 18 and 170 on a 2 mm one; that surface lies where the front truly is (0.01 to 0.04 mm).
-Not run, because the rule before had failed: the piston, the engine scan, the 32 older scans kept back. Not known: how like the engine's scraps these are.
+Not run, because the rule before had failed: the piston and the 32 older scans kept back.
+
+**On a real engine scan it would not have helped either** (attempt 3 against today's, one scan, laptop, tried afterwards to see whether a better rule is
+worth looking for): the mesh came out the same to the last vertex, all nine false holes open, no real hole closed. At two of the three holes the scraps
+do stop the filling first, and without them most of it passes that test; but then the other half of the time has 0 and 3 new laser cells there where 10
+are asked. At the third most is still refused. What is missing is laser lines from a second moment. With 41 % more laser points taken from the
+same recording, attempt 3 closes 38 % of one of the three (two loose strips, 13 and 11 cells) and nothing of the other two; one more hole is 41 % closed
+with today's test as well. So the scraps are not followed up; more laser points come first.
 
 ## What the metrics mean
 
