@@ -62,15 +62,17 @@ from ohs.track import posegraph as pg
 from ohs.track.posegraph import TrajectoryRow
 
 __all__ = ["JointParams", "Place", "depth_places", "starting_point", "joint_align", "choose_joint",
-           "depth_say", "judge", "judge_unseen", "fold_of", "straighten_with_lasers", "NOT_TAKEN", "COULD_NOT_TRY"]
+           "depth_say", "judge", "judge_unseen", "fold_of", "usable_lines", "straighten_with_lasers", "NOT_TAKEN", "TOO_FEW", "COULD_NOT_TRY"]
 
 log = logging.getLogger(__name__)
 
 _KD_WORKERS = 4
 
-#: added to Straighten's sentence when the joint path was worked out and not taken
+#: said after Straighten's sentence when the joint path was compared with today's and not taken
 NOT_TAKEN = "Fitting the camera path to the laser lines as well was not clearly better everywhere, so it was not used."
-#: ... and when it failed
+#: ... when there was too little to compare
+TOO_FEW = "Too few laser lines from different passes meet to fit the camera path to them as well."
+#: ... and when it could not be worked out
 COULD_NOT_TRY = "Fitting the camera path to the laser lines as well could not finish, so it was not used."
 
 
@@ -311,6 +313,13 @@ def _measured(Jc: np.ndarray, w: np.ndarray, grp: np.ndarray, n_grp: int, weak: 
 
 
 # --------------------------------------------------------------------------- the solve
+def _usual_s(points: int, nodes: int) -> tuple[float, float, float, float]:
+    """The usual seconds of a solve's parts, for its progress: before the rounds, the normals, a round's matching, a step.
+    Only their proportions matter (182 nodes: 1, 2.5, 0.3, 0.1 s; 899 nodes: 1, 2.8, 1.5, 1.9 s; 400,000 points)."""
+    k, n = points / 400_000, nodes / 900
+    return 0.1 + k, 0.1 + 2.5 * k, 0.05 + 1.5 * n, 0.03 + 1.8 * n * n
+
+
 def _sheet_planes(P: np.ndarray, sheet: np.ndarray) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """Each sheet of light's plane in the camera's frame, from its own points: ``(normal, 2 directions in it)``."""
     out = {}
@@ -326,16 +335,18 @@ def _sheet_planes(P: np.ndarray, sheet: np.ndarray) -> dict[int, tuple[np.ndarra
 def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: Sequence[TrajectoryRow],
                 start: Mapping[int, np.ndarray], places: Sequence[Place], *, laser: np.ndarray | None = None,
                 drift_scale: float = 1.0, params: JointParams | None = None, use: np.ndarray | None = None,
-                check: Callable[[], None] | None = None) -> tuple[dict[int, np.ndarray], dict]:
+                check: Callable[[], None] | None = None,
+                progress: Callable[[float], None] | None = None) -> tuple[dict[int, np.ndarray], dict]:
     """The joint solve (module docstring): ``(poses, report)``, ``T_wc`` of every tracked frame.
 
     ``points`` (N,3): laser points in the world as the tracked path ``rows`` placed them, ``frame``, ``times``, ``laser``
     as :class:`~ohs.track.path_choice.LaserJudge` takes them; ``use``: the points the solve may see (None: all);
     ``start``: the path to start from; ``places``: :func:`depth_places` of today's and the second way's run;
     ``drift_scale``: how much more than the usual the tracking drifted (the pose graph's report). With too few matches
-    ``start`` comes back as it is (``report["reason"]`` ``few_points``)."""
+    ``start`` comes back as it is (``report["reason"]`` ``few_points``). ``progress``: the share done, 0 to 1."""
     p = params or JointParams()
     check = check or (lambda: None)
+    say = progress or (lambda f: None)
     clock = time.perf_counter()
     rep: dict[str, Any] = {"reason": "", "changed": False, "rounds": [], "params": asdict(p)}
 
@@ -442,6 +453,21 @@ def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: 
         return np.concatenate([_log(E[:, :3, :3]), E[:, :3, 3]], axis=1)
 
     N = use_n = None
+    # how far the rounds are: each stretch matched, each solve and each look at the normals a share of its usual time
+    n_match, n_normals = len(np.unique(las.stretch)), 1 + (len(p.reach_mm) > 2)
+    s_start, s_normals, s_match, s_step = _usual_s(len(Pc), K)
+    whole = s_start + n_normals * s_normals + len(p.reach_mm) * (s_match + p.inner * s_step)
+    done = [0.0]
+
+    def tick(part: float) -> None:
+        done[0] += part / whole
+        say(min(done[0], 1.0))
+
+    def matched() -> None:
+        check()
+        tick(s_match / n_match)
+
+    tick(s_start)
     for rnd, reach in enumerate(p.reach_mm):
         check()
         W, eye, P = world()
@@ -453,7 +479,8 @@ def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: 
             first = np.concatenate([[0], np.flatnonzero(np.diff(node[q])) + 1]) if len(q) else np.zeros(0, np.int64)
             rank = np.arange(len(q)) - np.repeat(first, np.diff(np.append(first, len(q))))
             ask = np.sort(q[rank < p.samples])
-        i, j, n = las.match(W, N, use_n, ask, float(reach), check)
+            tick(s_normals)
+        i, j, n = las.match(W, N, use_n, ask, float(reach), matched)
         if len(i) < p.min_matches:
             return unchanged("few_points")
         if len(i) > p.max_matches:
@@ -547,6 +574,7 @@ def joint_align(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: 
             T[0] = NT[0]
             if n_sheet:
                 delta = delta + step[6 * K - 6:]
+            tick(s_step)
         rep["rounds"].append({"reach_mm": float(reach), "matches": int(len(i)), "groups": G, "node_pairs": int(len(pair)),
                               "miss_mm": round(float(np.median(np.abs(r))), 4), "used": round(float((w > 0).mean()), 3),
                               "step_mm": round(float(np.abs(x6[:, 3:]).max()), 4)})
@@ -602,17 +630,22 @@ def _between_seen(t: np.ndarray, seen: np.ndarray, rows: Sequence[TrajectoryRow]
     return (j > 0) & (j < len(fit)) & (before <= 1.5 * fold_s) & (after <= 1.5 * fold_s)
 
 
+def _part(progress: Callable[[float], None] | None, a: float, b: float) -> Callable[[float], None] | None:
+    """The progress of a part that takes the share from ``a`` to ``b`` of ``progress``."""
+    return None if progress is None else lambda f: progress(a + (b - a) * min(1.0, max(0.0, f)))
+
+
 def judge(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: Sequence[TrajectoryRow],
           paths: Mapping[str, Mapping[int, np.ndarray]], laser: np.ndarray | None = None,
-          check: Callable[[], None] | None = None) -> dict:
+          check: Callable[[], None] | None = None, progress: Callable[[float], None] | None = None) -> dict:
     """:mod:`ohs.track.path_choice`'s measure and rule on every point: the first path of ``paths`` against each other
     one: ``{name: report}``."""
     j = pc.LaserJudge(points, frame, times, rows, check, laser)
     ref, *others = list(paths)
     if j.why:
         return {n: {"chosen": ref, "reason": j.why} for n in others}
-    for n in paths:
-        j.add(n, paths[n])
+    for k, n in enumerate(paths):
+        j.add(n, paths[n], _part(progress, k / len(paths), (k + 1) / len(paths)))
     return {n: pc._compare(j, ref, n) for n in others}
 
 
@@ -635,7 +668,8 @@ class _Unseen:
 
 def judge_unseen(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: Sequence[TrajectoryRow], half: np.ndarray,
                  paths: Sequence[Mapping[str, Mapping[int, np.ndarray]]], laser: np.ndarray | None = None,
-                 check: Callable[[], None] | None = None, fold_s: float = JointParams.fold_s) -> dict:
+                 check: Callable[[], None] | None = None, fold_s: float = JointParams.fold_s,
+                 progress: Callable[[float], None] | None = None) -> dict:
     """The rule on points no fit saw: ``paths[f]`` are the paths to compare on the points with ``half != f`` (the first
     one against each other one), pooled over both folds: ``{name: report}``. Points where the fold had nothing before or
     nothing after (:func:`_between_seen`) make no pairs, and count as not covered."""
@@ -651,25 +685,31 @@ def judge_unseen(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows:
                           None if laser is None else np.asarray(laser)[k], span)
         if j.why:
             return {n: {"chosen": ref, "reason": j.why} for n in others}
-        for n in paths[f]:
-            j.add(n, paths[f][n])
+        for k, n in enumerate(paths[f]):
+            m = 2 * len(paths[f])
+            j.add(n, paths[f][n], _part(progress, (f * len(paths[f]) + k) / m, (f * len(paths[f]) + k + 1) / m))
         judges.append(j)
     both = _Unseen(judges)
     both.n_points = int(np.isfinite(t).sum())
     return {n: pc._compare(both, ref, n) for n in others}
 
 
+#: the share of the time of the two fits on half the points, their judgement, the fit on every point and its judgement
+#: (that scan: 9, 8, 8, 13, 6 s; a made-up one of 10 minutes with 5 million points: 36, 34, 185, 47, 112 s)
+_CHOOSE = (0.18, 0.17, 0.24, 0.26, 0.15)
+
+
 def choose_joint(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows: Sequence[TrajectoryRow],
                  today: Mapping[int, np.ndarray], start: Mapping[int, np.ndarray], places: Sequence[Place], *,
                  laser: np.ndarray | None = None, drift_scale: float = 1.0, params: JointParams | None = None,
                  check: Callable[[], None] | None = None, depth: Callable[[Mapping[int, np.ndarray]], dict] | None = None,
-                 always_fit: bool = False) -> tuple[dict[int, np.ndarray], dict]:
+                 always_fit: bool = False, progress: Callable[[float], None] | None = None) -> tuple[dict[int, np.ndarray], dict]:
     """Today's path or the joint one (module docstring, "The check"): ``(poses, report)``. The report has ``chosen``
     (``today`` / ``joint``), ``reason`` (``nearer``, or why not: the rule's, or the solve's), ``folds`` (the two
     fits), ``unseen`` (the rule's report on the points left out), ``all`` (the finished path on every point), ``depth`` and ``fit``.
     ``depth``: the depth pictures' say on the finished path (:func:`depth_say`): the lasers cannot see a slide along a plate.
     ``always_fit``: fit and judge the whole path even when it was refused and put it in the report as ``path`` (a study's);
-    the poses returned stay today's."""
+    the poses returned stay today's. ``progress``: the share done of the fits and the lasers' judgements (:data:`_CHOOSE`)."""
     p = params or JointParams()
     clock = time.perf_counter()
     kw = dict(laser=laser, drift_scale=drift_scale, params=p, check=check)
@@ -682,22 +722,23 @@ def choose_joint(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows:
         rep["reason"] = "failed"
         return out, rep
     half = fold_of(frame, times, p.fold_s)
+    say = [_part(progress, a, b) for a, b in zip(np.cumsum((0.0,) + _CHOOSE[:-1]), np.cumsum(_CHOOSE))]
     seen = []
     for f in (0, 1):
-        new, fit = joint_align(points, frame, times, rows, start, places, use=half == f, **kw)
+        new, fit = joint_align(points, frame, times, rows, start, places, use=half == f, progress=say[f], **kw)
         rep["folds"].append({k: v for k, v in fit.items() if k != "params"})
         if not fit["changed"]:
             rep["reason"] = fit["reason"]
             break
         seen.append({"today": today, "joint": new})
     if not rep["reason"]:
-        rep["unseen"] = got = judge_unseen(points, frame, times, rows, half, seen, laser, check, p.fold_s)["joint"]
+        rep["unseen"] = got = judge_unseen(points, frame, times, rows, half, seen, laser, check, p.fold_s, say[2])["joint"]
         rep["reason"] = "" if got["reason"] == "nearer" else got["reason"]
     if not rep["reason"] or always_fit:
-        new, fit = joint_align(points, frame, times, rows, start, places, **kw)
+        new, fit = joint_align(points, frame, times, rows, start, places, progress=say[3], **kw)
         rep["fit"] = fit
         if fit["changed"]:
-            rep["all"] = judge(points, frame, times, rows, {"today": today, "joint": new}, laser, check)["joint"]
+            rep["all"] = judge(points, frame, times, rows, {"today": today, "joint": new}, laser, check, say[4])["joint"]
             if always_fit:
                 rep["path"] = new
         rep["reason"] = rep["reason"] or (rep["all"] or fit)["reason"]
@@ -712,7 +753,8 @@ def choose_joint(points: np.ndarray, frame: np.ndarray, times: np.ndarray, rows:
 
 
 def depth_say(rec_path: Any, calib: Any, rows: Sequence[TrajectoryRow], params: pg.StraightenParams | None = None,
-              depth_params: Any = None, check: Callable[[], None] | None = None) -> Callable[[Mapping[int, np.ndarray]], dict]:
+              depth_params: Any = None, check: Callable[[], None] | None = None,
+              progress: Callable[[float], None] | None = None) -> Callable[[Mapping[int, np.ndarray]], dict]:
     """The ``depth`` of :func:`choose_joint`: Straighten's depth check (:func:`ohs.track.posegraph.depth_check`) of a path
     against the tracked one, on the recording's pictures."""
     from ohs.io.recording import RecordingReader  # noqa: PLC0415
@@ -721,12 +763,23 @@ def depth_say(rec_path: Any, calib: Any, rows: Sequence[TrajectoryRow], params: 
 
     def say(poses: Mapping[int, np.ndarray]) -> dict:
         kf = pg.select_keyframes(rows, p.kf_travel_mm, p.kf_rotation_deg, p.kf_max_gap_s, p.max_keyframes)
-        return pg.depth_check(RecordingReader(rec_path), calib, rows, kf, dict(poses), p, depth_params, check)
+        return pg.depth_check(RecordingReader(rec_path), calib, rows, kf, dict(poses), p, depth_params, check, progress)
 
     return say
 
 
 # --------------------------------------------------------------------------- Make mesh's step
+#: the share of the time of the step's parts: today's way, the second way, the fits with the lasers' judgements, the depth check
+#: (a hand scan of 80 s: 12, 48, 44 and 3 s on the processor)
+_STEP = (0.1, 0.42, 0.45, 0.03)
+
+
+def usable_lines(laser: Mapping[str, Any] | None) -> bool:
+    """Whether :func:`ohs.track.fusion.load_laser_lines`' points can be fitted: with times, some points, all of one recording."""
+    return bool(laser is not None and laser.get("frame_time") is not None and len(laser["points"]) > 0
+                and len(np.unique(np.asarray(laser["frame_source"])[laser["frame"]])) == 1)
+
+
 def straighten_with_lasers(
     rec_path: Any,
     calib: Any,
@@ -743,29 +796,39 @@ def straighten_with_lasers(
 
     ``laser``: what :func:`ohs.track.fusion.load_laser_lines` returns (``points``, ``frame``, ``laser``, ``frame_time``,
     ``frame_source``) for the tracked path, or None. The other arguments, the poses and the report are
-    ``straighten_trajectory``'s. Without laser points its result comes back as it is. Else the report gets ``laser_fit``:
+    ``straighten_trajectory``'s; ``progress`` stops short of the end when the step ends early. Without usable laser points
+    (:func:`usable_lines`) its result comes back as it is. Else the report gets ``laser_fit``:
     ``chosen`` (``joint`` or ``today``), ``reason`` (:func:`choose_joint`'s, or ``tags``: tags were seen, which hold a scan
     better than its own shape; ``no_places``: the scan never comes back over an earlier part; ``failed``), ``tried``,
     ``near_mm`` ([before, after]: median distance of the laser lines of different moments, on points no fit saw), ``places``,
-    the check's numbers and ``seconds``. When the joint path is taken, ``reason``, ``changed``, ``correction_mm``,
-    ``correction_deg``, ``loops_accepted``, ``loops`` and ``verdict`` are its own, and ``laser_fit["other"]`` keeps the
-    first ones; otherwise poses and numbers are today's to the last bit and the verdict gets one more sentence."""
-    usable = (laser is not None and laser.get("frame_time") is not None and len(laser["points"]) > 0
-              and len(np.unique(np.asarray(laser["frame_source"])[laser["frame"]])) == 1)
+    ``said`` (a sentence for the user when it was tried and not taken, else None), the check's numbers and ``seconds``. When
+    the joint path is taken, the report is its own (:func:`_taken`) and ``laser_fit["other"]`` keeps the fields it replaced;
+    otherwise poses and report are today's to the last bit, ``laser_fit`` apart."""
     kw = dict(depth_params=depth_params, cancelled=cancelled)
+    try:
+        usable = usable_lines(laser)
+    except Exception:  # noqa: BLE001 - whatever is wrong with the laser points, today's way runs
+        log.exception("the laser points cannot be used to fit the camera path")
+        usable = False
     if not usable:
         return pg.straighten_trajectory(rec_path, calib, trajectory, params=params, progress=progress, **kw)
     last = [0]
+    ends = np.cumsum(_STEP)
 
-    def part(a: float, b: float) -> Callable[[int, int], None] | None:
+    def part(n: int) -> Callable[[float], None] | None:
+        """The progress (a share) of the step's part ``n``: never backwards."""
         if progress is None:
             return None
 
-        def report(k: int, n: int) -> None:
-            last[0] = max(last[0], int(1000 * (a + (b - a) * min(1.0, k / max(n, 1)))))
+        def report(f: float) -> None:
+            last[0] = max(last[0], int(round(1000 * (ends[n] - _STEP[n] * (1.0 - min(1.0, max(0.0, f)))))))
             progress(last[0], 1000)
 
         return report
+
+    def counted(n: int) -> Callable[[int, int], None] | None:
+        say = part(n)
+        return None if say is None else lambda k, of: say(k / max(of, 1))
 
     def check() -> None:
         if cancelled is not None and cancelled():
@@ -773,34 +836,30 @@ def straighten_with_lasers(
 
     rows = pg._as_rows(trajectory)
     ctx: dict[str, Any] = {}
-    today, rep = pg.straighten_trajectory(rec_path, calib, rows, params=params, progress=part(0.0, 0.1), ctx=ctx, **kw)
+    today, rep = pg.straighten_trajectory(rec_path, calib, rows, params=params, progress=counted(0), ctx=ctx, **kw)
     rep = dict(rep or {})
     clock = time.perf_counter()
-    fit: dict[str, Any] = {"chosen": "today", "reason": "", "tried": False}
-    poses = today
+    fit: dict[str, Any] = {"chosen": "today", "reason": "", "tried": False, "said": None}
     try:
-        poses, rep = _joint_step(rec_path, calib, rows, laser, today, rep, ctx.get("loops"), fit, params, joint, depth_params,
-                                 part, check, cancelled)
+        poses, out = _joint_step(rec_path, calib, rows, laser, today, rep, ctx, fit, params, joint, depth_params, part, counted,
+                                 check, cancelled)
     except InterruptedError:
         raise
     except Exception:  # noqa: BLE001 - whatever goes wrong here, today's result stands
         check()  # a cancel that came out as another error is a cancel
         log.exception("the joint fit of the camera path failed; Straighten's own result is used")
-        poses = today
-        fit.update(chosen="today", reason="failed")
-        rep["verdict"] = f"{(rep.get('verdict') or '').strip()} {COULD_NOT_TRY}".strip()
+        poses, out = today, rep
+        fit.update(chosen="today", reason="failed", said=COULD_NOT_TRY)
+        fit.pop("other", None)
     fit["seconds"] = round(time.perf_counter() - clock, 1)
-    rep["laser_fit"] = fit
-    if progress is not None and last[0] < 1000:
-        progress(1000, 1000)
-    return poses, rep
+    return poses, {**out, "laser_fit": fit}
 
 
 def _joint_step(rec_path: Any, calib: Any, rows: list[TrajectoryRow], laser: Mapping[str, Any], today: dict, rep: dict,
-                loops: Sequence[tuple] | None, fit: dict, params: pg.StraightenParams | None, joint: JointParams | None,
-                depth_params: Any, part: Callable, check: Callable[[], None],
+                ctx: dict, fit: dict, params: pg.StraightenParams | None, joint: JointParams | None, depth_params: Any,
+                part: Callable, counted: Callable, check: Callable[[], None],
                 cancelled: Callable[[], bool] | None) -> tuple[dict, dict]:
-    """:func:`straighten_with_lasers` after today's path: ``(poses, report)`` to use; fills ``fit``."""
+    """:func:`straighten_with_lasers` after today's path: ``(poses, report)`` to use; fills ``fit``. ``ctx``: what today's run left."""
     if (rep.get("tags") or {}).get("seen"):
         fit["reason"] = "tags"
         return today, rep
@@ -811,42 +870,74 @@ def _joint_step(rec_path: Any, calib: Any, rows: list[TrajectoryRow], laser: Map
     if (why := pc.LaserJudge(points, frame, times, rows, check, names).why):  # the lasers could not say yes
         fit["reason"] = why
         return today, rep
-    ctx: dict[str, Any] = {}
+    fit["tried"] = True
+    ctx2: dict[str, Any] = {}
     second, srep = pg.straighten_trajectory(rec_path, calib, rows, params=pg.stretch_params(params), depth_params=depth_params,
-                                            progress=part(0.1, 0.3), cancelled=cancelled, ctx=ctx)
-    start, places, scale = starting_point((today, rep, loops), (second, srep, ctx.get("loops")))
-    step = part(0.3, 1.0)
-    asked = [0]
-
-    def tick() -> None:  # the solves and judgements call this a few hundred times
-        check()
-        asked[0] += 1
-        if step is not None:
-            step(asked[0], asked[0] + 250)
-
+                                            progress=counted(1), cancelled=cancelled, ctx=ctx2)
+    start, places, scale = starting_point((today, rep, ctx.get("loops")), (second, srep, ctx2.get("loops")))
     poses, got = choose_joint(points, frame, times, rows, today, start, places, laser=names, drift_scale=scale, params=joint,
-                              check=tick, depth=depth_say(rec_path, calib, rows, params, depth_params, check))
+                              check=check, depth=depth_say(rec_path, calib, rows, params, depth_params, check, part(3)),
+                              progress=part(2))
     unseen = got.get("unseen") or {}
-    fit.update(chosen=got["chosen"], reason=got["reason"], tried=True, near_mm=unseen.get("near_mm"), places=len(places),
+    fit.update(chosen=got["chosen"], reason=got["reason"], near_mm=unseen.get("near_mm"), places=len(places),
                second_way={k: srep.get(k) for k in ("reason", "loop_candidates", "loops_accepted", "depth_check")},
                unseen=got.get("unseen"), all=got.get("all"), depth=got.get("depth"),
                fit=None if got.get("fit") is None else {k: v for k, v in got["fit"].items() if k != "params"})
     if got["chosen"] != "joint":
-        rep["verdict"] = f"{(rep.get('verdict') or '').strip()} {NOT_TAKEN}".strip()
+        fit["said"] = (NOT_TAKEN if got["reason"] in ("not_clearly_nearer", "worse_somewhere", "depth_disagrees") else
+                       TOO_FEW if got["reason"] in ("few_points", "short_scan") else COULD_NOT_TRY)
         return today, rep
+    own = _taken(rows, poses, _held(places, poses, joint or JointParams()), rep, srep, got, ctx)
+    fit["places_held"] = own["loops_accepted"]
+    fit["other"] = {k: rep.get(k) for k in own}
+    if (say := part(3)) is not None:
+        say(1.0)
+    return poses, {**rep, **own}
+
+
+def _held(places: Sequence[Place], poses: Mapping[int, np.ndarray], p: JointParams) -> list[Place]:
+    """The places the finished path holds: those whose Geman-McClure weight in :func:`joint_align` is above a quarter there."""
+    out = []
+    mu = (p.place_prune_mm / p.place_sigma_mm) ** 2
+    for q in places:
+        E = invert_se3(q.T_ba) @ invert_se3(np.asarray(poses[q.b])) @ np.asarray(poses[q.a])
+        e = np.concatenate([_log(E[None, :3, :3])[0], E[:3, 3]])
+        if (mu / (mu + float(e @ q.info @ e))) ** 2 > 0.25:
+            out.append(q)
+    return out
+
+
+def _taken(rows: Sequence[TrajectoryRow], poses: Mapping[int, np.ndarray], held: Sequence[Place], rep: Mapping[str, Any],
+           srep: Mapping[str, Any], got: Mapping[str, Any], ctx: Mapping[str, Any]) -> dict:
+    """The fields of Straighten's report that the joint path replaces: what it moved, the places it holds (``loops``) of all
+    that both ways tried, the depth check of this very path and the error against a simulated scan's truth. The numbers of
+    today's own solve (``residual_mm``, ``drift_scale``) are None: they say nothing about this path."""
     good = [r for r in rows if r[2]]
     old, new = np.stack([np.asarray(r[3], dtype=np.float64) for r in good]), np.stack([poses[int(r[0])] for r in good])
     turn = np.degrees(np.linalg.norm(_log(np.swapaxes(old[:, :3, :3], 1, 2) @ new[:, :3, :3]), axis=1))
     mm = float(np.linalg.norm(new[:, :3, 3] - old[:, :3, 3], axis=1).max())
-    own = ("reason", "changed", "correction_mm", "correction_deg", "loops_accepted", "loops", "verdict")
-    fit["other"] = {k: rep.get(k) for k in own}
-    rep = {**rep, "reason": "straightened", "changed": True, "correction_mm": mm, "correction_deg": float(turn.max()),
-           "loops_accepted": len(places), "loops": [[q.a, q.b] for q in places], "verdict": _words(len(places), unseen["near_mm"], mm)}
-    return poses, rep
+    pairs = {(q.a, q.b) for q in held}
+    both = {tuple(c["frames"]): c for r in (rep, srep) for c in r.get("candidates") or []}
+    out = {"reason": "straightened", "changed": True, "correction_mm": mm, "correction_deg": float(turn.max()),
+           "loop_candidates": max(len(both), int(rep.get("loop_candidates") or 0), int(srep.get("loop_candidates") or 0)),
+           "loops_accepted": len(held), "loops": [[q.a, q.b] for q in held],
+           "candidates": [{**c, "kept": k in pairs} for k, c in both.items()],
+           "residual_mm": None, "drift_scale": None, "depth_check": got.get("depth"),
+           "verdict": _words(len(held), got["unseen"]["near_mm"], mm)}
+    gt, truth = ctx.get("gt"), rep.get("ground_truth")
+    if gt and truth:
+        from ohs.app.process import trajectory_errors  # noqa: PLC0415
+
+        truth = {**truth, "after": pg._gt_summary(trajectory_errors(gt, [(int(r[0]), poses[int(r[0])], True) for r in good]))}
+        if truth.get("revisits"):
+            truth["revisits"] = {**truth["revisits"], "after": pg._revisit_errors(
+                gt, poses, [tuple(c["frames"]) for c in rep["candidates"]], pg.StraightenParams.view_distance_mm, ctx.get("gaps") or {})}
+        out["ground_truth"] = truth
+    return out
 
 
 def _words(places: int, near: Sequence[float], mm: float) -> str:
-    """Straighten's sentence when the joint path was taken."""
+    """Straighten's sentence when the joint path was taken; ``places``: how many places it holds."""
     from_depth = f" and {pg._plural(places, 'place')} where the scan comes back" if places else ""
     return (f"Fitted the camera path to the laser lines{from_depth}: laser lines of different passes went from {near[0]:.2f} to "
             f"{near[1]:.2f} mm apart, and the camera moved by up to {mm:.1f} mm.")

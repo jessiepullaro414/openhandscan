@@ -897,8 +897,8 @@ _KEY_DOCS = {
         "little of it. true: the camera path is then also fitted to the scan's laser lines, together with the\n"
         "tracking and the depth. The result is used only when laser lines that were left out of the fit lie\n"
         "clearly closer together, at no moment farther apart, and the depth does not speak against it;\n"
-        "otherwise, and without lasers, the mesh is exactly as before. Takes some minutes more on a long scan.\n"
-        "false (the default): depth alone."
+        "otherwise, and without lasers, the mesh is exactly as before. Takes some minutes more on a long scan;\n"
+        "not at Preview quality. false (the default): depth alone."
     ),
     "board.squares_x": "Chessboard squares, square and marker size (mm) and ArUco dictionary of the board.",
     "board.paper": '"letter" or "a4" (used by `ohs printables`).',

@@ -192,6 +192,9 @@ DEFAULT_FLOATERS = {"min_size_mm": 5.0}
 #: camera), so Straighten keeps the larger shares. Before, Follow the camera had 72 % and Straighten 12 %, and the percentage stood at 80 to 83 % while
 #: Straighten ran for minutes. The parts that do not run are left out and the rest scaled (:func:`make_mesh_plan`).
 MAKE_MESH_SHARES = {"track": 0.47, "straighten": 0.37, "refine": 0.03, "edits": 0.13}
+#: Straighten's share against the others' when it fits the camera path to the laser lines too (``[process]
+#: straighten_lasers``): about a third more time than without (:data:`STRAIGHTEN_LASERS_END`)
+STRAIGHTEN_LASERS_SHARE = 0.5
 #: "Refine from the images" inside Make mesh (``[process] refine_from_images``, ENGINE_PLAN X6, off by default): its
 #: share against the parts above (they keep theirs and are scaled with it)
 SPACETIME_SHARE = 0.15
@@ -211,8 +214,10 @@ FINE_WALLS_DISK_MARGIN_MB = 2048.0
 #: passed over (the percentage jumps ahead, never back: Straighten saves its mesh at 0.96; before, the first fuse
 #: started below the loop search's end)
 STRAIGHTEN_SPANS = {"loops": (0.0, 0.1), "fuse": (0.1, 0.45), "crossings": (0.45, 0.75), "fuse2": (0.75, 0.95)}
-#: ... when the camera path is fitted to the laser lines too, which takes about as long as the rest together
-STRAIGHTEN_SPANS_LASERS = {"loops": (0.0, 0.5), "fuse": (0.5, 0.72), "crossings": (0.72, 0.87), "fuse2": (0.87, 0.95)}
+#: ... where the loops' part ends when the camera path is fitted to the laser lines too (``[process] straighten_lasers``;
+#: :func:`straighten_spans`). It adds 80 to 115 s to the 250 to 480 s Straighten took on four hand scans (2026-12-23, this
+#: PC, the step on its processor), and more against the rest on a computer with a faster graphics card
+STRAIGHTEN_LASERS_END = 0.35
 
 #: what the busy line says while a job of each kind runs
 _BUSY = {"process_scan": "Making the mesh…", "process_track": "Following the camera…",
@@ -849,6 +854,15 @@ def crossings_only_words(verdict: str | None, lasers: str) -> str:
     return f"{v.rstrip('.')}. But the laser lines cross: {lasers}"
 
 
+#: added to Straighten's summary when it ran again, changes nothing now, and an earlier run had moved the scan
+BACK_TO_TRACK = "The mesh is the one from Follow the camera again."
+
+
+def _then(said: str | None, more: str | None) -> str | None:
+    """The sentences ``said`` with the sentence ``more`` after them; as they are without it."""
+    return said if not more or not said else f"{said.rstrip('.')}. {more}"
+
+
 #: what the laser crossings' report says when they were not run because the tags held the scan
 TAGS_HELD_CROSSINGS = "The tags held the scan, so the laser crossings were not used to move it."
 
@@ -873,14 +887,20 @@ def crossings_after_tags(rep: dict | None) -> dict | None:
 
 def straighten_lasers(track_dir: Path) -> dict | None:
     """The laser points for :func:`ohs.track.joint_align.straighten_with_lasers`: Follow the camera's raw points per laser
-    frame with their times, as its path placed them. None: none kept, or they cannot be read (then Straighten runs as
-    without lasers). ``tools/scorecard.py`` (``_app_straighten``) asks here too."""
-    from ohs.track.fusion import load_laser_lines
+    frame with their times, as its path placed them. None: none kept, or they cannot be read or used, whatever the reason
+    (then Straighten runs as without lasers). ``tools/scorecard.py`` (``_app_straighten``) asks here too."""
+    try:
+        from ohs.track.fusion import load_laser_lines
+        from ohs.track.joint_align import usable_lines
 
-    lines, why = load_laser_lines(track_dir / LASER_LINES, track_dir / "laser_points.ply")
+        lines, why = load_laser_lines(track_dir / LASER_LINES, track_dir / "laser_points.ply")
+        if lines is not None and not usable_lines(lines):
+            lines, why = None, "no points, or no times that fit"
+    except Exception:  # a locked file, too little memory: the loops are worth more than this step
+        log.exception("straighten: the laser points could not be read, so the camera path is not fitted to them")
+        return None
     if lines is None:
         log.info("straighten: no laser points to fit the camera path to (%s)", why)
-        return None
     return lines
 
 
@@ -1672,16 +1692,29 @@ def _span(span: tuple[float, float], f: float) -> float:
     return span[0] + (span[1] - span[0]) * min(1.0, max(0.0, float(f)))
 
 
+def straighten_spans(at: float) -> dict[str, tuple[float, float]]:
+    """:data:`STRAIGHTEN_SPANS`' parts after the loops, in the room left when the bar stands at ``at`` of Straighten: the
+    laser step ends early when it is not tried or refused, and the percentage then goes on from where it is."""
+    a0, end = STRAIGHTEN_SPANS["loops"][1], STRAIGHTEN_SPANS["fuse2"][1]
+    if at <= a0:
+        return dict(STRAIGHTEN_SPANS)
+    k = (end - at) / (end - a0)
+    return {name: (at + (a - a0) * k, at + (b - a0) * k) for name, (a, b) in STRAIGHTEN_SPANS.items() if name != "loops"}
+
+
 def make_mesh_plan(*, straighten: bool, refine: bool, edits: bool, spacetime: bool = False,
-                   fine_walls: bool = False) -> dict[str, tuple[float, float]]:
+                   fine_walls: bool = False, lasers: bool = False) -> dict[str, tuple[float, float]]:
     """The span of the percentage each part of a Make mesh (or a recipe on everything) takes: ``{part: (from, to)}``
     in order, from :data:`MAKE_MESH_SHARES` for the parts that run (UX_PLAN R18). ``spacetime``: "Refine from the
     images" between Straighten and Refine with lasers (``[process] refine_from_images``, off by default:
     :data:`SPACETIME_SHARE`). ``fine_walls``: "Make only the thin walls finer" right after Straighten (a choice per
-    scan, ENGINE_PLAN X5 step 2: :data:`FINE_WALLS_SHARE`), only when it will run."""
+    scan, ENGINE_PLAN X5 step 2: :data:`FINE_WALLS_SHARE`), only when it will run. ``lasers``: Straighten fits the camera
+    path to the laser lines too (:data:`STRAIGHTEN_LASERS_SHARE`)."""
     run = {"track": True, "straighten": straighten, FINE_WALLS: fine_walls, "spacetime": spacetime, "refine": refine,
            "edits": edits}
     table = {**MAKE_MESH_SHARES, "spacetime": SPACETIME_SHARE, FINE_WALLS: FINE_WALLS_SHARE}
+    if lasers:
+        table["straighten"] = STRAIGHTEN_LASERS_SHARE
     shares = {k: table[k] for k in ("track", "straighten", FINE_WALLS, "spacetime", "refine", "edits") if run[k]}
     total = sum(shares.values())
     out, a = {}, 0.0
@@ -2903,16 +2936,24 @@ class ProcessManager:
                 sparams = StraightenParams(tags=bool(getattr(self.st.cfg.process, "straighten_tags",
                                                              StraightenParams.tags)))  # ENGINE_PLAN X8 step 2
                 lasers = (straighten_lasers(sp.dir / "track")
-                          if getattr(self.st.cfg.process, "straighten_lasers", False) else None)
-                spans = STRAIGHTEN_SPANS if lasers is None else STRAIGHTEN_SPANS_LASERS
-                kw = dict(params=sparams, progress=_straighten_progress(prog.sub(*spans["loops"])),
-                          cancelled=lambda: ctx.cancelled)
+                          if self._lasers_in_straighten(quality_or_none(track.get("quality"))) else None)
+                spans = STRAIGHTEN_SPANS
                 if lasers is None:
-                    poses, rep = straighten_trajectory(sp.recording_dir, calib, traj, **kw)
+                    poses, rep = straighten_trajectory(sp.recording_dir, calib, traj, params=sparams,
+                                                       progress=_straighten_progress(prog.sub(*spans["loops"])),
+                                                       cancelled=lambda: ctx.cancelled)
                 else:  # the camera path is fitted to the laser lines too; it is used when unseen lines say it is better
                     from ohs.track.joint_align import straighten_with_lasers
 
-                    poses, rep = straighten_with_lasers(sp.recording_dir, calib, traj, lasers, **kw)
+                    said, at = _straighten_progress(prog.sub(0.0, STRAIGHTEN_LASERS_END)), [0.0]
+
+                    def progress(k: int, n: int) -> None:
+                        at[0] = STRAIGHTEN_LASERS_END * k / max(n, 1)
+                        said(k, n)
+
+                    poses, rep = straighten_with_lasers(sp.recording_dir, calib, traj, lasers, params=sparams, progress=progress,
+                                                        cancelled=lambda: ctx.cancelled)
+                    spans = straighten_spans(at[0])
                 lasers = None  # hundreds of MB on a long scan
             except (JobCancelled, InterruptedError):
                 raise
@@ -2963,6 +3004,8 @@ class ProcessManager:
             rep["laser_curves"] = crep
             adjusted = bool(crep.get("changed"))
             crossings = int(crep["crossings"]) if adjusted else None
+            # why the path was not fitted to the laser lines; not beside the crossings, which do use the laser lines
+            not_fitted = None if adjusted else (rep.get("laser_fit") or {}).get("said")
             if not looped and not adjusted:
                 # no loop (or loops that show the passes already line up) and nothing for the lasers to fix:
                 # the base (and its edits) stay
@@ -2970,6 +3013,9 @@ class ProcessManager:
                 # loops closed and nothing moved: said as what "skipped" means (UX_PLAN R22)
                 msg = msg.replace(": the passes already line up", ", but there was nothing to straighten: the passes "
                                                                   "already line up", 1)
+                msg = _then(msg, not_fitted)
+                if self._back_to_track(ctx, sp, rep, before):
+                    msg = _then(msg, BACK_TO_TRACK)
                 _write_json(sp.dir / "straighten.json", rep)
                 with sp.lock:  # the base stays; its report says that Straighten found nothing to correct
                     res_rep = _read_json(sp.result_dir / "report.json")
@@ -3011,6 +3057,7 @@ class ProcessManager:
                            crossings_only_words(verdict, lasers))
                 if isinstance(crep.get("warning"), str) and crep["warning"]:  # ENGINE_PLAN X0a: it may be fooled
                     verdict = f"{verdict.rstrip('.')}. {crep['warning']}"
+            verdict = _then(verdict, not_fitted)
             # R2-5: what its own (last) fuse warned (a full pool...): not the track's, nor the crossings' (in the summary)
             own = sp._own_warnings.pop("straighten", [])
             self._stage_end(sp, "straighten", state="done", summary=verdict, loops=int(loops or 0),
@@ -3026,6 +3073,31 @@ class ProcessManager:
             _rmtree(nxt)
             self._stage_end(sp, "straighten", state="failed", summary=_stage_failed("straighten", e))
             raise
+
+    def _lasers_in_straighten(self, quality: str | None) -> bool:
+        """Whether Straighten also fits the camera path to the laser lines: ``[process] straighten_lasers``, but not at
+        Preview quality, which is for a quick look."""
+        return quality != "preview" and bool(getattr(self.st.cfg.process, "straighten_lasers", False))
+
+    def _back_to_track(self, ctx: Any, sp: ScanProcess, rep: dict, before: dict) -> bool:
+        """Straighten ran again and changes nothing now, but an earlier run did: the mesh of Follow the camera is the base
+        again, as after any stage that makes a new base (the edits go, the later stages start over), since "skipped" means
+        that its camera path is the scan's (:meth:`_current_poses`). False when no earlier run moved the scan."""
+        old = sp.dir / "straighten"
+        if not ((before.get("state") == "done" or old.is_dir()) and (sp.dir / "track" / "mesh.ply").is_file()):
+            return False
+        report = _read_json(sp.dir / "track" / "report.json") or {}
+        _set_straighten(report, rep)
+        if sp.live is None:  # a cancel from here on is too late: the job ends done
+            ctx.commit()
+        with sp.lock:
+            quality = sp.state["stages"]["track"].get("quality")
+            for name in ("fuse", "spacetime", "refine", FINE_WALLS):
+                sp.state["stages"][name] = _empty_state(sp.pid, sp.sid)["stages"][name]
+                _rmtree(sp.dir / name)
+        self._new_base(sp, "track", sp.dir / "track", report, quality)
+        _rmtree(old)
+        return True
 
     def _current_poses(self, sp: ScanProcess) -> dict[int, np.ndarray]:
         with sp.lock:
@@ -3740,7 +3812,7 @@ class ProcessManager:
             keep = bool(fine and fine.get("keep"))
             # each part's share of the percentage (UX_PLAN R18: MAKE_MESH_SHARES), the parts that run only
             spans = make_mesh_plan(straighten=straighten, refine=refine, edits=bool(ops), spacetime=spacetime,
-                                   fine_walls=keep)
+                                   fine_walls=keep, **({"lasers": True} if self._lasers_in_straighten(q) else {}))
             sp.plan = [{"stage": k, "from": round(a, 4), "to": round(b, 4)} for k, (a, b) in spans.items()]
             p_ops = spans["edits"][0] if "edits" in spans else 1.0
             self._do_track(ctx, sp, prog.sub(*spans["track"]), q, s.get("voxel_mm"), keep_depth=keep)

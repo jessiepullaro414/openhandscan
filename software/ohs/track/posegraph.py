@@ -1428,10 +1428,10 @@ def _depth_decide(counts: list[tuple[np.ndarray, np.ndarray]]) -> dict:
 
 def depth_check(reader: Any, calib: Any, rows: Sequence[TrajectoryRow], kf_pos: Sequence[int],
                 poses_new: dict[int, np.ndarray], p: StraightenParams, depth_params: Any = None,
-                check: Callable[[], None] | None = None) -> dict:
+                check: Callable[[], None] | None = None, progress: Callable[[float], None] | None = None) -> dict:
     """Which path the depth pictures fit: the tracked one (``rows``) or ``poses_new`` (module docstring, step 7b).
     Returns ``used`` (``straightened`` / ``tracked``), ``why``, the pairs and the pooled shares (``fit``, ``thru``:
-    [tracked, straightened]), ``frames`` (depth computed) and ``seconds``."""
+    [tracked, straightened]), ``frames`` (depth computed) and ``seconds``. ``progress``: the share of the pairs done."""
     t0 = time.perf_counter()
     kf_frames = [int(rows[k][0]) for k in kf_pos]
     T_t = np.stack([np.asarray(rows[k][3], dtype=np.float64) for k in kf_pos])
@@ -1448,9 +1448,11 @@ def depth_check(reader: Any, calib: Any, rows: Sequence[TrajectoryRow], kf_pos: 
         return depth[pos], (clouds._rays * z[..., None])[z > 0]
 
     counts = []
-    for a, b in pairs:
+    for n, (a, b) in enumerate(pairs):
         if check is not None:
             check()
+        if progress is not None:
+            progress(n / len(pairs))
         pa, pb = pos_of.get(kf_frames[a]), pos_of.get(kf_frames[b])
         if pa is None or pb is None:
             continue

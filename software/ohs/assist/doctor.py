@@ -190,7 +190,18 @@ def facts(report: dict) -> list[dict]:
         add("mesh_empty", "Finished mesh", "empty: nothing was built")
 
     st = health.get("straighten") if isinstance(health.get("straighten"), dict) else {}
-    if _num(st.get("loops_accepted")) is not None:
+    if _get(st, "laser_fit", "chosen") == "joint":
+        v = "the camera path was fitted to the laser lines"
+        n = _num(st.get("loops_accepted")) or 0
+        if n:
+            v += f" and to {n:.0f} place{'' if n == 1 else 's'} where the scan comes back"
+        near = _get(st, "laser_fit", "near_mm")
+        if isinstance(near, list) and len(near) == 2 and None not in (_num(near[0]), _num(near[1])):
+            v += f"; laser lines of different passes went from {_num(near[0]):.2f} to {_num(near[1]):.2f} mm apart"
+        if _num(st.get("correction_mm")) is not None:
+            v += f"; the path was corrected by up to {_num(st['correction_mm']):.1f} mm"
+        add("straighten", "Straighten", v)
+    elif _num(st.get("loops_accepted")) is not None:
         v = f"{_num(st['loops_accepted']):.0f} loops closed"
         if _num(st.get("loop_candidates")) is not None:
             v += f" of {_num(st['loop_candidates']):.0f} candidates"

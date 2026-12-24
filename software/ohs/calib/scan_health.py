@@ -109,8 +109,9 @@ def straighten_summary(rep: dict | None) -> dict | None:
     the largest change of a camera position / orientation, the loops' residual before and after,
     the drift scale, the crossings' miss and move, and what the tags in view did (ENGINE_PLAN X8 step 2: ``reason``
     is the loops' own outcome and ``changed`` means the poses changed, by the loops or the tags; ``tags``: acted,
-    reason, how many were used, how far they moved the scan; left out for a report from before the tags). None for no
-    report."""
+    reason, how many were used, how far they moved the scan; left out for a report from before the tags), and whether the
+    camera path was fitted to the laser lines (``laser_fit``: chosen, ``joint`` when it was; reason; near_mm, how far the
+    laser lines of different moments lay apart before and after; left out when it was not asked for). None for no report."""
     if not isinstance(rep, dict):
         return None
     res = rep.get("residual_mm") if isinstance(rep.get("residual_mm"), dict) else None
@@ -118,8 +119,10 @@ def straighten_summary(rep: dict | None) -> dict | None:
     tg = rep.get("tags") if isinstance(rep.get("tags"), dict) else None
     tags = {} if tg is None else {"tags": {"acted": bool(tg.get("acted")), "reason": tg.get("reason"),
                                            "used": len(tg.get("used") or []), "moved_mm": tg.get("moved_mm")}}
+    lf = rep.get("laser_fit") if isinstance(rep.get("laser_fit"), dict) else None
+    laser_fit = {} if lf is None else {"laser_fit": {k: lf.get(k) for k in ("chosen", "reason", "near_mm")}}
     return {
-        **tags,
+        **tags, **laser_fit,
         "reason": rep.get("reason"), "changed": rep.get("changed"),
         "keyframes": rep.get("keyframes"), "loop_candidates": rep.get("loop_candidates"),
         "loops_accepted": rep.get("loops_accepted"),
