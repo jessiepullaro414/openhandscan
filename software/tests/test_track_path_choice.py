@@ -203,3 +203,23 @@ def test_a_pose_that_is_not_a_number_or_missing_keeps_the_first_path():
     del short[7]
     for other in (broken, short):
         assert C.choose_path(W, s.F, s.t, rows, {"a": s.poses(s.T), "b": other}, laser=s.L) == ("a", {"chosen": "a", "reason": "failed"})
+
+
+# --------------------------------------------------------------------------- lost partners
+def lifted(s, T, mm, a, b):
+    """``T`` with the moments from ``a`` to ``b`` seconds moved up."""
+    out = T.copy()
+    out[(s.t >= a) & (s.t < b), 2, 3] += mm
+    return out
+
+
+@pytest.mark.parametrize("seconds", [5.0, 1.5])
+@pytest.mark.parametrize("mm", [1.0, 4.0])
+def test_a_moment_the_first_path_has_off_is_still_protected(mm, seconds):
+    """The first path has a moment (a whole block of time or a part of one) 1 or 4 mm off, the second one, true elsewhere, throws
+    it 15 mm away. The first path's own partners there are not near, and yet it is the better one there."""
+    s = Scan(relief, over, LONG)
+    first = lifted(s, bent(s.t, s.T, 1.5, 0.0, 0.5), mm, 35.0, 35.0 + seconds)
+    name, rep = s.choose(first, lifted(s, s.T, 15.0, 35.0, 35.0 + seconds))
+    assert (name, rep["reason"]) == ("first", "worse_somewhere") and min(abs(at - 35.0) for at in rep["blocks_worse_at_s"]) < 0.5
+    assert s.choose(first, s.T)[0] == "second"

@@ -13422,6 +13422,34 @@ and 0.86 -> 0.20 mm, the skirts' sizes unchanged. Most of what is no longer move
 cannot tell. 2.3 M triangles and 6.9 M points take 139 s and 2 GB more. Not shown yet: a real scan with known truth, slots and ribs under 0.5 mm, a
 path error that starts inside the place.
 
+## The path check refuses a true path on the piston; two attempts to cure it failed (study, 2026-12-24)
+
+`path_choice.py` calls a block of time worse when the other path brings together fewer than 85 % of the pairs the first one does. On the simulated
+piston that refuses the joint path (error 0.64 / 1.28 -> 0.32 / 0.85 mm, median / 90 %) and the true path as well: the pairs within 2 mm are
+the same by both (6318 and 6293), the lost ones lay 3.8 mm apart and were never partners. **The rule is unchanged: every cure tried also let bad
+paths through.** Processor only, simulated scans; a piece of 1 to 8 s of a good path thrown 3 to 15 mm or turned.
+
+First attempt, the lasers' rule alone (4 scenes, 3339 paths worse than today's in the piece): seven ways of counting, none reached the 0 newly let
+through that was asked. That test was partly unfair: on the piston today's rule stops many pieces only through the false loss. So a second one, its
+rules written down before any number, asked the whole decision (lasers and depth) on four scenes not judged before:
+
+| | today's rule | near pairs counted alike by both paths, and the block's median | the same, and no moment may lose most of its pairs |
+|---|---|---|---|
+| bad paths taken, of 3333 (allowed: not more, in every scene) | 710 | 721, more in 3 of 4 scenes | 565 |
+| of these pieces of 1 / 2 / 4 / 8 s (about 833 each) | 268 / 192 / 157 / 93 | 254 / 195 / 159 / 113 | 219 / 155 / 119 / 72 |
+| newly let through and more than 0.5 mm worse across the surface (allowed: 0) | - | 2 | 2 |
+| true path refused for lost pairs, four looks at 86 runs, lasers only (asked: fewer than today's) | 4 | 1 | 5 |
+
+The two forbidden ones are a 1 s piece slid 15 mm along a plate, holes and all. **Today's decision itself takes 21 % of these made-up bad paths**,
+32 % of the 1 s pieces: slides along a plate and very short pieces are what it hardly sees. The joint fit itself never made such a piece in the 86
+runs, and no joint path worse than today's was taken in them. The depth spoke against 116 of 120 pieces of 4 s thrown across a plate or bracket, but
+18 of 120 slid along it. Four tests were added: a moment the first path has 1 or 4 mm off stays protected from one thrown 15 mm.
+Not shown: real scans (they were to follow only after a pass), fold paths that differ from each other.
+
+**The gyro as a judge of size, tried on recordings of the calibration board:** the camera's turns against the gyro's gave a gyro error of +0.2, -1.2,
+-2.4 and +1.1 % in four recordings (each +-0.1 to 0.3; the method read a made-up +0.80 % as +0.75 to +0.81). 0.2 % would be needed. A lens 1 % too long
+moves the result by 0.1 to 0.8 %, not enough for this spread; the cause is not known. A fifth recording was cut off by the time limit, two were not run.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
