@@ -13582,6 +13582,34 @@ are not recorded. One hint at a time; it stops by itself. Rules set before the n
 worked out again. Working out 100 s of recording takes 2 to 3 minutes on the mini PC. "Work it out" in today's Lasers and Check steps still waits for another request before
 its off. The 40 and 80 ms and the light labels are to be checked first on the real scanner.
 
+## More laser points per picture row (trial, left out, 2026-12-25)
+
+The line finder keeps the two strongest line-like spots of a picture row. The trial also takes up to four weaker ones, upright lasers only, when they form a long line, the other camera
+sees them within 0.5 px and the depth agrees. Three real scans of one engine, no true shape: judged by laser lines of other moments. Limits written before the numbers.
+
+| | today | added | added within 0.5 mm (needed) | over 2 mm (allowed) |
+|---|---|---|---|---|
+| Scan 3 (3 of 8 frames) | | +41 % | 85.9 % (83.4) | 0.16 % (1.44) |
+| front | 2,302,545 | +23 % | 83.3 % (79.9) | 0.69 % (1.47) |
+| whole engine | 5,190,142 | +18 % | 79.6 % (76.0) | 1.42 % (2.89) |
+
+That is on the path from the joint fit. On the app's own path, which the front and the whole engine use because their joint path was refused, each misses one limit. The added points are 5 to 6 points of percent
+less clean than today's upright lines alone.
+
+**Meshes with and without them** (joint path, all frames):
+
+| rule | Scan 3 | front |
+|---|---|---|
+| false holes closed, the steps of Make mesh | **0 of 9** | **0 of 5** |
+| the same with `laser_first.py` after them | 1 of 9 by the rule, but only 46 % filled seen straight on | 0 of 5 |
+| real holes stay open | yes | yes |
+| held-out laser lines: median, 90th percentile | -1.3 %, +0.3 % | -0.5 %, -0.5 % |
+| pulley not further off by over 0.05 mm (72.37 / 26.99) | **no**, 72.98 to 73.16 / 27.49 to 27.35 | **no**, 71.71 to 72.06 / 27.35 to 27.43 |
+
+So they stay out. Make mesh could not have closed these holes with them anyway: Refine only moves the surface that is there, and besides it only gaps under 5 mm are filled.
+
+**Open, and larger: Refine makes the pulley's large ring grow by 0.7 to 1.0 mm** with today's points already (72.00 to 72.98 on Scan 3, 71.05 to 71.71 on the front). Where that arises is being measured.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
