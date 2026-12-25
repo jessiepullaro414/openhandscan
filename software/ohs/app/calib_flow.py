@@ -245,6 +245,7 @@ def laser_observations_from_recording(
     max_frames: int | None = None,
     progress: ProgressFn | None = None,
     names: Sequence[str] = LINE_NAMES,
+    positions: Sequence[int] | None = None,
 ) -> tuple[list[LaserBoardObservation], list[dict], np.ndarray]:
     """Board observations with laser lines from a recording: ``(observations, per_frame, K)``.
 
@@ -252,7 +253,8 @@ def laser_observations_from_recording(
     (``laser_params.lines_per_family`` is raised to that). The observations hold the line pixels
     per family (``LaserLines.as_dict()``). ``per_frame[k]["points"]``: board points per laser and
     region (:func:`_point_counts`); a family with several lasers is counted as one entry under the
-    family's name here, since which line is which is only known after the fit.
+    family's name here, since which line is which is only known after the fit. ``positions``: the frames
+    to look at, by their place in the recording (``step`` and ``max_frames`` are then not used).
     """
     reader = _reader(rec_path)
     _check_size(reader, calib.stereo)
@@ -264,7 +266,7 @@ def laser_observations_from_recording(
         lp = replace(lp, lines_per_family=need)
     lp_one = replace(lp, lines_per_family=1)  # a frame with one laser lit shows one line of its family
     lit_map = {int(k): v for k, v in (dict(getattr(reader, "meta", {}) or {}).get("lit") or {}).items()}
-    positions = _positions(len(reader), step, max_frames)
+    positions = _positions(len(reader), step, max_frames) if positions is None else [int(p) for p in positions]
     observations: list[LaserBoardObservation] = []
     per_frame: list[dict] = []
     for k, pos in enumerate(positions):
@@ -311,6 +313,7 @@ def lasers_from_recording(
     names: Sequence[str] = LINE_NAMES,
     ransac_thresh_mm: float = 0.5,
     progress: ProgressFn | None = None,
+    observed: tuple[list[LaserBoardObservation], list[dict], np.ndarray] | None = None,
 ) -> tuple[dict[str, LaserPlane], dict]:
     """Laser-plane calibration from a recording of the board crossed by the laser lines.
 
@@ -323,10 +326,12 @@ def lasers_from_recording(
     Returns ``(planes, report)``: only fitted lasers are in ``planes``; the report holds the
     :func:`fit_laser_planes` report (per laser: views, points, plane; per family: the separated
     sheets), ``names``, ``region_used`` per laser, in-sample residuals, the change versus
-    ``calib.lasers`` (if any) and per-frame counts per laser.
+    ``calib.lasers`` (if any) and per-frame counts per laser. ``observed``: what
+    :func:`laser_observations_from_recording` gave for these frames, already found: then nothing is
+    read (``step``, ``stereo_validate`` and ``laser_params`` are not used).
     """
     names = tuple(names)
-    observations, per_frame, K = laser_observations_from_recording(
+    observations, per_frame, K = observed if observed is not None else laser_observations_from_recording(
         rec_path, calib, spec, step=step, region=region, paper=paper, margin_mm=margin_mm,
         stereo_validate=stereo_validate, laser_params=laser_params, progress=progress, names=names,
     )

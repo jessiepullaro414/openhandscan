@@ -190,6 +190,30 @@ def test_the_place_hint_names_the_picture_that_lacks_it():
     assert t["text"].endswith("of the left picture"), t  # upside down: the engine's right camera is the person's left
 
 
+def test_a_sliver_of_the_board_in_common_is_neither_counted_nor_solved(rig_views, monkeypatch):
+    """Eight corners in two columns, seven of them in one, are not on one line, yet no board position can be told from them:
+    one such view among 60 threw the solve off by centimetres. The screen must not count a view the solve refuses."""
+    from ohs.calib import board, stereo
+
+    spec, pairs = rig_views
+    found = {id(img): board.detect_charuco(img, spec) for pair in pairs for img in pair}
+    k = next(k for k, p in enumerate(pairs) if all(len(found[id(img)][1]) == 70 for img in p))
+    uv, ids = found[id(pairs[k][1])]
+    keep = (ids % 10 == 0) | (ids == 1)
+    assert keep.sum() == g.MIN_COMMON
+    found[id(pairs[k][1])] = (uv[keep], ids[keep])
+    for m in (board, stereo):
+        monkeypatch.setattr(m, "detect_charuco", lambda img, spec: found[id(img)])
+    calib, rep = stereo.calibrate_stereo(pairs, spec, SIZE)
+    _, live = g.fit_stereo_corners([(*found[id(a)], *found[id(b)]) for a, b in pairs], spec, SIZE)
+    assert rep["views_used"] == live["views_used"] == len(pairs) - 1
+    assert any(r["pair"] == k and "rows or columns" in r["reason"] for r in rep["views_rejected"])
+    det = g.BoardDetector("stereo", spec)
+    why = [g.usable_reason(det.detect(SimpleNamespace(index=j, t_host=float(j), left=a, right=b, image_size=SIZE)))
+           for j, (a, b) in enumerate(pairs)]
+    assert [j for j, w in enumerate(why) if w is not None] == [k] and why[k].startswith("both cameras must see more"), why
+
+
 def test_a_view_missing_part_of_the_board_names_the_picture():
     img = np.zeros((8, 8), np.uint8)
     ids = np.arange(70, dtype=np.int32)

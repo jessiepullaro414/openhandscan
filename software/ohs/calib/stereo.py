@@ -3,7 +3,7 @@
 :func:`calibrate_stereo` pipeline:
 
 1. detect ChArUco corners in every raw left and right image (:func:`ohs.calib.board.detect_charuco`);
-   a view needs ``min_corners`` non-collinear corners;
+   a view needs ``min_corners`` corners that are not on one line, in :data:`MIN_LINES` rows and columns;
 2. calibrate each camera's intrinsics from *all* of its own views (pinhole + 5 distortion
    coefficients k1 k2 p1 p2 k3); drop outlier corners (reprojection error > max(0.75 px,
    5 x median): in distant views OpenCV's sub-pixel refinement can lock onto a nearby marker
@@ -43,6 +43,9 @@ GOOD_RMS_PX = 0.5
 GOOD_COVERAGE = 0.6
 GOOD_VIEWS = 12  # "good" also needs this many views of both cameras ...
 GOOD_TILT_DEG = 20.0  # ... and a view tilted at least this much (flat views leave the focal length loose)
+# a view's corners are in at least this many rows and columns: a sliver (7 + 1 corners in two columns) is not on one line, yet
+# its position cannot be told; one among 60 good views threw the solve off by centimetres (2026-12-13)
+MIN_LINES = 3
 MIN_VIEWS = 4  # absolute minimum per camera / for the stereo step (15-25 recommended)
 CORNER_OUTLIER_PX = 0.75  # corners with a larger reprojection error (and > 5 x median) are dropped
 _CRITERIA = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 100, 1e-10)
@@ -63,12 +66,20 @@ def _check_image(img: np.ndarray, image_size: tuple[int, int], what: str) -> Non
         raise ValueError(f"{what} is {w}x{h}, expected {image_size[0]}x{image_size[1]}")
 
 
+def too_narrow(ids: np.ndarray, across: int) -> bool:
+    """Do these corners (of a board with ``across`` corners in a row) lie in fewer than :data:`MIN_LINES` rows or columns?"""
+    ids = np.asarray(ids).reshape(-1)
+    return min(len(np.unique(ids % across)), len(np.unique(ids // across))) < MIN_LINES
+
+
 def _usable(ids: np.ndarray, spec: CharucoSpec, min_corners: int) -> str | None:
     """None if a detection is usable, else the reason."""
     if len(ids) < min_corners:
         return f"only {len(ids)} corners (< {min_corners})"
     if make_charuco_board(spec).checkCharucoCornersCollinear(np.asarray(ids, np.int32).reshape(-1, 1)):
         return "corners are collinear"
+    if too_narrow(ids, spec.squares_x - 1):
+        return f"corners in fewer than {MIN_LINES} rows or columns"
     return None
 
 

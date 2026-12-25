@@ -13502,10 +13502,55 @@ It helps when the calibration is off and the angle then stays (0.77 -> 0.16 %, s
 So it is not built. Correcting only a turn clearly larger than its error bar was not tried.
 
 **What moves the angle is not known, but opening the camera does not:** in the overnight run with the scanner fixed ("The warm-up measured overnight"), 24
-openings 3 minutes apart changed the size read by at most 0.064 % from one to the next, on a smooth curve (0.007 % about it), and 60 minutes of streaming by 0.13 %
-in all. Inside one recording made in the hand the angle holds to about 0.02 deg, near and far, left and right, still and moving. Next: looks at the board with the
+openings 3 minutes apart changed the size read by at most 0.064 % from one to the next, on a smooth curve (0.007 % about it). Warming and cooling move it
+slowly: about 0.3 % over 45 minutes from cold, about 0.35 % while cooling. Inside one recording made in the hand the angle holds to about 0.02 deg, near and far, left and right, still and moving. Next: looks at the board with the
 scanner untouched, put down and picked up, and before and after scan-like use, together with the first real try of the calibration by recording.
 Every number here is the board's own length: it says nothing about a wrong focal length, and no scan has been measured with the correction.
+
+## The whole calibration from one recording: the engine (`ohs/app/calib_sweep.py`, not used by the app yet, 2026-12-24)
+
+The person records while moving slowly over the board; the engine picks the pictures, solves cameras, lasers and motion sensor with the solvers the guided steps use,
+judges itself on stretches of the recording a solve did not see, and names what is missing. Rules set before the numbers; two of the four are not met.
+
+| rule | result |
+|---|---|
+| 1 simulator: no worse than the guided steps | cameras yes (focal length within 0.02 %); lasers yes, 0.069 against 0.087 mm; **motion sensor no**, 0.016 / 0.016 against 0.003 / 0.015 deg |
+| 2 real recordings: not worse on another recording of the evening, 5 of 7 | **no, 2 of 7** (stretches kept out of the same recording: better 7 of 7) |
+| 3 simulator: a bad recording is never called good | **one of five is**: moved too fast for half of it; its cameras are right (0.04 %), its lasers 0.148 mm against 0.088 |
+| 4 memory and time | yes, 229 MB |
+
+The angle between the cameras differs between recordings minutes apart (section above); how much of rule 2 that explains was not measured. No real recording was made
+for this way yet: the seven are those of the motion sensor step, without lasers. An independent review of the first version found results called good that were not; mended, each with a test:
+
+- Cameras that moved against each other **between** recordings (0.4 % of board length: the recordings are refused together) or **inside** one (its quarters range over 0.3 % or more).
+  Sound recordings read at most 0.18 and 0.17 %; 14 halves of real recordings gave no false refusal. A creep of 0.05 deg inside a recording stays unseen.
+- `ok` is now exactly "nothing is missing", and every fault names something to do; the motion sensor uses all recordings on one time axis, so adding seconds helps.
+- A view with corners in fewer than 3 rows or 3 columns is refused, **in the guided Cameras step too** (solver and live count): one such sliver among 60 views threw a solve off by centimetres.
+- All 18 rules the review could remove without a test failing are guarded now, and 23 new ones.
+
+**Still open: a board that is not flat is called good** (sag 0.5 mm: 6 of 6, focal length 0.9 % off; 1 mm: 2 of 6, 1.8 %; from 1.5 mm never). The guided step does not see it either; next section.
+
+## A calibration board that is not flat (study, nothing changed, 2026-12-24)
+
+The owner's board is a loose sheet of paper. A solver that also finds the sheet's shape was tried on made-up corners and on 15 recordings of five evenings.
+
+- **It spoils the cameras.** Made up, with the owner's own poses: a bow of 1 mm along the long side costs 4.4 % of focal length, the shapes found in the recordings 0.6 to 2.4 %. The
+  board's length hardly shows it (0.02 to 0.05 %). Many tilted views make it two to three times smaller.
+- **The real sheet is wavy** (0.16 to 0.43 mm rms, about 1 mm at most), its print uneven (0.12 mm rms, the same every evening). It is the sheet and not the lens: maps from two halves
+  of a recording, the board up to 250 px elsewhere in the picture, correlate 0.96 to 0.99 in four of the five recordings with narrow error bars.
+
+| rule, set before | smooth bend, 3 numbers | every corner free, 203 numbers |
+|---|---|---|
+| made up: at most a third of today's error | 24 of 24 | 15 of 15 |
+| made up: a flat board at most 0.05 % worse | 0.03 | 0.047 |
+| real: evenings whose recordings agree on the shape, 3 of 4 | **1** | **1** |
+| real: not worse on another recording, 5 of 7 | **3** | **4** |
+| spread of the focal length, 7 motion sensor recordings (1.6 % today) | 0.5 % | 0.13 % |
+| the same, 8 Cameras step recordings (1.2 % today) | 1.7 % | 1.7 % |
+
+Both fail, so neither is in the program. The smooth bend is dropped. The free one was thought of after the first real numbers, so its 0.13 % is a reason to test it again, not a result:
+one recording with the sheet loose and one with it glued to glass, with a rule that leaves out the angle between the cameras (that moves by itself; its spread did not shrink).
+**Not shown:** the true focal length, and that the board is why scans read small: solved flat, the eight are off both ways (-1.7 to +1.9 %).
 
 ## What the metrics mean
 

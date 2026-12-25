@@ -16,7 +16,7 @@
 Capture rules (all in **frame time**, ``t_host``, never wall time, so a simulator on a fast
 virtual clock behaves like a real camera):
 
-* **usable**: stereo needs >= 8 corners seen by both cameras; lasers / check need a board pose and
+* **usable**: stereo needs >= 8 corners seen by both cameras, in at least 3 rows and 3 columns (the solve's own rule); lasers / check need a board pose and
   >= 15 margin points on each laser line;
 * **steady** (:class:`SteadyTracker`): the corners moved less than 1 px (90th percentile of the
   common corners, both cameras for stereo) between processed frames, for 0.5 s; the lasers step
@@ -101,6 +101,7 @@ import numpy as np
 
 from ohs.calib.stereo import GOOD_TILT_DEG as STEREO_TILT_DEG
 from ohs.calib.stereo import GOOD_VIEWS as STEREO_VIEWS  # the grade's tilt (calib_results.stereo_checks)
+from ohs.calib.stereo import too_narrow
 
 __all__ = ["Detection", "BoardDetector", "SteadyTracker", "SpeedSteadyTracker", "novelty", "usable_reason", "coverage", "diversity",
            "next_hint", "region_of", "finish_label", "line_label", "families", "line_problems", "meet_distance",
@@ -284,6 +285,7 @@ class Detection:
     # and of the whole left picture (for a board lost in the dark); the session's camera exposure follows them
     paper: float | None = None
     scene: float | None = None
+    across: int = 0  # the board's corners in a row (0: not told; its corners' ids count row by row)
 
     @property
     def common(self) -> int:
@@ -418,6 +420,7 @@ class BoardDetector:
             K, D = self._rect.K, None
         cl, il = detect_charuco(left, spec)
         d = Detection(self.kind, int(frame.index), float(frame.t_host), (w, h), left, right, cl, il)
+        d.across = int(spec.squares_x) - 1
         if self.kind == "stereo":
             d.corners_r, d.ids_r = detect_charuco(right, spec)
         if len(il) >= MIN_POSE_CORNERS:
@@ -1163,6 +1166,8 @@ def usable_reason(d: Detection | None) -> str | None:
         if d.common < MIN_COMMON:
             return (f"both cameras must see the board ({d.common} common corner{'s' if d.common != 1 else ''}, "
                     f"need {MIN_COMMON})")
+        if d.across and too_narrow(np.intersect1d(d.ids_l, d.ids_r), d.across):
+            return "both cameras must see more of the board (only a narrow strip of it is in both pictures)"
         return None
     if d.T_cb is None:
         return "the board was not found (show the whole board, avoid glare)"
