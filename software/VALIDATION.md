@@ -13608,7 +13608,28 @@ less clean than today's upright lines alone.
 
 So they stay out. Make mesh could not have closed these holes with them anyway: Refine only moves the surface that is there, and besides it only gaps under 5 mm are filled.
 
-**Open, and larger: Refine makes the pulley's large ring grow by 0.7 to 1.0 mm** with today's points already (72.00 to 72.98 on Scan 3, 71.05 to 71.71 on the front). Where that arises is being measured.
+**Open, and larger: Refine makes the pulley's large ring grow by 0.7 to 1.0 mm** with today's points already (72.00 to 72.98 on Scan 3, 71.05 to 71.71 on the front). Next section.
+
+## Why Refine makes the pulley's ring grow: the laser points read too large (diagnosis, nothing changed, 2026-12-25)
+
+Large ring, 72.37 mm by caliper; Scan 3, points and surfaces read in the same cells, 95 % range from redrawing moments of 2 s. (Read so, a surface comes out about 0.35 mm larger than in the section above.)
+
+| | mm |
+|---|---|
+| the laser points | **73.65** (73.48 to 73.73) |
+| fused surface before Refine | 72.36 |
+| after the pull onto the laser points | 73.28 |
+| after the laser shaping alone | 72.37 |
+| laser points, with the sheet positions the joint fit found | **72.64** (72.53 to 72.81) |
+| after the pull onto those | 72.45 |
+
+Refine does not overshoot: it goes two thirds of the way to points that lie too far out. Its check by halves cannot see that, both halves share the error. No single laser, viewing angle or distance stands out. The
+joint fit gives each laser sheet a small shift and tilt, but the points are written without it; put in, most of the growth is gone. The whole engine shows the same (73.90, with the sheets 72.39).
+
+**Not switched on.** With the sheets put in, the small ring on Scan 3 (26.99) gets worse, 27.44 to 26.39; so does the front's large ring, 71.56 to 71.28; and on the whole engine the points then lie 0.42 mm inside the
+fused surface over the whole scan. Two fits of the same scan give shifts 0.4 mm apart. **Not shown:** whether the sheets really lie elsewhere than calibrated, or the fit hides another error in them. A laser calibration
+made right before a scan can tell.
+
 
 ## What the metrics mean
 
