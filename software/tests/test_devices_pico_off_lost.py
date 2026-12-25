@@ -18,7 +18,7 @@ import pytest
 
 from test_devices_pico import SimPico, wait_until
 
-from ohs.devices.pico import Pico, PicoParams
+from ohs.devices.pico import Pico, PicoError, PicoParams
 
 
 class LostOffSim(SimPico):
@@ -67,6 +67,51 @@ def test_a_lit_laser_keeps_its_heartbeat():
             time.sleep(3.0)  # twice the watchdog
             assert s.duties()[0] == 30 * 65535 // 100
             pico.all_off()
+            assert s.duties()[:2] == [0, 0]
+    finally:
+        s.close()
+
+
+def test_an_off_is_not_confirmed_by_the_late_answer_to_an_on():
+    """The answer to an on came after its timeout, while an off waited for one that never came: the off counted as done and the
+    heartbeats went on, so the board's watchdog never acted either."""
+    s = SimPico()
+    try:
+        with Pico(PicoParams(heartbeat_s=0.2, timeout_s=0.3), transport=s.port) as pico:
+            push, write, late = s.port.push, s.host_write, []
+            s.port.push = lambda data, *a: late.append(data) if b"OK EMIT" in data else push(data, *a)
+            with pytest.raises(TimeoutError):
+                pico.set_emitters(40, 40, 0)  # it lights, its answer hangs
+            s.port.push = push
+
+            def lose_the_off(data: bytes) -> None:
+                if data.startswith(b"EMIT 0 0 0"):
+                    for d in late:
+                        push(d)
+                else:
+                    write(data)
+
+            s.host_write = lose_the_off
+            with pytest.raises(PicoError, match="to an off"):
+                pico.all_off()
+            assert s.duties()[:2] == [26214, 26214] and pico.emitters[:2] == (40, 40), "it says what the board said"
+            assert wait_until(lambda: s.duties()[:2] == [0, 0], timeout=4.0) < 2.5  # no heartbeat: the watchdog
+            s.host_write = write
+            pico.all_off()  # the next one is taken
+            assert pico.emitters == (0, 0, 0)
+    finally:
+        s.close()
+
+
+def test_nothing_is_lit_any_more_once_it_is_to_stay_dark():
+    s = SimPico()
+    try:
+        with Pico(PicoParams(timeout_s=0.3), transport=s.port) as pico:
+            pico.set_emitters(40, 0, 0)
+            pico.stay_dark()
+            pico.all_off()
+            with pytest.raises(PicoError, match="closing"):
+                pico.set_emitters(40, 0, 0)
             assert s.duties()[:2] == [0, 0]
     finally:
         s.close()

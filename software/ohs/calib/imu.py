@@ -277,12 +277,15 @@ def calibrate_imu_camera(
     imu_t: np.ndarray,
     gyro: np.ndarray,
     max_offset_s: float = 0.2,
+    static: bool = True,
 ) -> tuple[ImuCalibration, dict]:
     """Estimate ``ImuCalibration(R_ci, time_offset, gyro_bias)`` from camera orientations and gyro.
 
     ``cam_t`` (N,) camera timestamps, ``cam_R_wc`` (N, 3, 3) camera orientations in any fixed world
     frame (e.g. the board), ``imu_t`` (M,) IMU host timestamps, ``gyro`` (M, 3) raw gyro (rad/s).
-    Returns ``(calibration, report)``; raises ``ValueError`` for unusable input.
+    Returns ``(calibration, report)``; raises ``ValueError`` for unusable input. ``static`` False: no part is taken as still,
+    the bias comes out of the turning (a slow steady turn looks still to the sensor, and only the camera poses in it tell:
+    for a solve from which those poses were left out).
     """
     cam_t = np.asarray(cam_t, dtype=np.float64).reshape(-1)
     R_wc = np.asarray(cam_R_wc, dtype=np.float64).reshape(-1, 3, 3)
@@ -307,7 +310,7 @@ def calibrate_imu_camera(
         cam_t, R_wc = cam_t[~bad_pose], R_wc[~bad_pose]
 
     # 1. static segment -> bias
-    seg = find_static_segment(imu_t, gyro)
+    seg = find_static_segment(imu_t, gyro) if static else None
     bias0, static_info = np.zeros(3), None
     if seg is not None:
         i0, i1 = seg

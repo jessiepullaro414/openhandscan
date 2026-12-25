@@ -3,7 +3,9 @@
 :class:`CalibrationSession` is a device *sink* like :class:`~ohs.server.session.ScanSession`
 (``seed_imu`` / ``on_frame`` / ``on_imu`` / ``on_event``) for one kind: ``stereo``, ``lasers``,
 ``check`` (views) or ``imu`` (a continuous recording). Laser focusing (``focus``, X4m) is a session of its own,
-:class:`ohs.server.calib_focus.FocusSession`, that the manager starts, routes and ends like these.
+:class:`ohs.server.calib_focus.FocusSession`, that the manager starts, routes and ends like these; so is the "record and
+move" calibration (``sweep``), :class:`ohs.server.calib_sweep_session.SweepSession`, cameras, lasers and motion sensor from one
+recording.
 
 Threads:
 
@@ -118,9 +120,11 @@ from typing import Any, Callable
 import numpy as np
 
 from ohs import __version__
-from ohs.server import calib_carry, calib_focus
+from ohs.server import calib_carry, calib_focus, calib_sweep_result
+from ohs.server import calib_sweep_session as sweep
 from ohs.server import calib_guide as guide
 from ohs.server import calib_results
+from ohs.server.devices import STILL_LIT_TEXT
 from ohs.server.imaging import encode_jpeg
 from ohs.server.jobs import failure_notice
 from ohs.server.protocol import ApiError, jsonable, now_iso, preview_message
@@ -132,9 +136,10 @@ __all__ = ["CalibrationSession", "CalibrationManager", "SnapshotRecording", "KIN
 
 log = logging.getLogger(__name__)
 
-KINDS = ("stereo", "lasers", "imu", "check", "focus")  # focus: laser focusing (X4m, ohs.server.calib_focus)
-TARGET_VIEWS = {"stereo": (15, 25), "lasers": (5, 10), "check": (3, 5), "imu": (0, 0), "focus": (0, 0)}
-MIN_VIEWS = {"stereo": 4, "lasers": 3, "check": 1, "imu": 0, "focus": 0}
+#: focus: laser focusing (X4m, ohs.server.calib_focus); sweep: record and move (ohs.server.calib_sweep_session)
+KINDS = ("stereo", "lasers", "imu", "check", "focus", "sweep")
+TARGET_VIEWS = {"stereo": (15, 25), "lasers": (5, 10), "check": (3, 5), "imu": (0, 0), "focus": (0, 0), "sweep": (0, 0)}
+MIN_VIEWS = {"stereo": 4, "lasers": 3, "check": 1, "imu": 0, "focus": 0, "sweep": 0}
 IMU_STILL_S = 2.0
 IMU_MIN_S = 22.0  # 2 s still + 20 s of rotation
 IMU_MAX_S = 62.0  # 2 s still + 60 s of rotation
@@ -161,7 +166,7 @@ GUIDANCE = {
     "check": "Hold the board near, in the middle and far away (3–5 views), with both laser lines on the page.",
 }
 _KIND_TITLE = {"stereo": "Camera calibration", "lasers": "Laser calibration", "imu": "Motion sensor calibration",
-               "check": "Calibration check", "focus": calib_focus.TITLE}
+               "check": "Calibration check", "focus": calib_focus.TITLE, "sweep": sweep.TITLE}
 _REASON_HINTS = (
     ("both cameras", "Hold the whole board in front of both cameras, 200–500 mm away."),
     ("not found", "Show the whole board to the camera and avoid reflections on it."),
@@ -1819,6 +1824,7 @@ class CalibrationManager:
         self.session: CalibrationSession | None = None  # the current one (active), or the last one saved
         self.last_report: dict | None = None
         self._job: Any = None
+        self.pressed_at: float | None = None  # when the trigger press being handled went down (time.monotonic)
 
     # ------------------------------------------------------------------ status
     @property
@@ -1858,7 +1864,22 @@ class CalibrationManager:
         if s.kind == "focus":  # no views, nothing worked out or saved (X4m)
             raise ApiError(409, "Laser focusing has no views to capture, work out or save.",
                            "Press Next laser or the trigger to go on, or Cancel to stop focusing.")
+        if s.kind == "sweep":
+            raise ApiError(409, sweep.NO_VIEWS_TEXT, "Press Record, or Stop when you have moved everywhere.")
         return s
+
+    @property
+    def _sweep(self) -> bool:
+        """The "record and move" calibration is open (its solve and save are its own)."""
+        return self.active and self.session.kind == "sweep"
+
+    def sweep_record(self) -> dict:
+        """Record and move: start recording, or add another recording."""
+        return sweep.record(self)
+
+    def sweep_stop(self) -> dict:
+        """Record and move: stop recording and work it out."""
+        return sweep.stop(self)
 
     def _focus_or_409(self) -> Any:
         s = self.session
@@ -1917,6 +1938,8 @@ class CalibrationManager:
         if dev.source == "camera" and dev.has_pico and any(self._levels(s.kind)):
             with getattr(s, "_emit_lock", None) or contextlib.nullcontext():  # (a test's stand-in has none)
                 if not getattr(s, "active", True) or getattr(s, "state", "capturing") in ("solving", "result"):
+                    return
+                if getattr(s, "_stop", None) is not None and s._stop.is_set():  # it is ending: _off_first has been
                     return
                 dev.emitters_to(s.emitter_levels(self._levels(s.kind)))  # the session's own laser levels, if it set them
 
@@ -2011,6 +2034,8 @@ class CalibrationManager:
                 raise ApiError(409, "A scan is running.", "Stop the scan first, then calibrate.")
             if self.active and self.session.kind == "focus":  # it calibrates nothing (X4m)
                 raise ApiError(409, calib_focus.RUNNING_TEXT, "Finish it or cancel it first.")
+            if self._sweep:
+                raise ApiError(409, sweep.RUNNING_TEXT, "Finish it or cancel it first.")
             if self.active:
                 raise ApiError(409, f"The {_STEP_WORDS.get(self.session.kind, 'other')} calibration is already "
                                     "running.", "Finish it or cancel it first.")
@@ -2032,6 +2057,11 @@ class CalibrationManager:
                 if s.ending:  # its worker ended it during the start, before it was the session: end it now
                     self.focus_ended(s, s.end_why or "failed")
                 safe_call("publishing the calibration", self.publish)  # the step runs: a failed publish is no error
+                safe_call("publishing the device", st.publish_device)
+                return s.to_dict()
+            if kind == "sweep":  # record and move: a session of its own; no camera calibration needed
+                s = self.session = sweep.start(self, target, calib, source)
+                safe_call("publishing the calibration", self.publish)
                 safe_call("publishing the device", st.publish_device)
                 return s.to_dict()
             if kind != "stereo" and calib is None:
@@ -2145,9 +2175,27 @@ class CalibrationManager:
         st.publish_device()
         return s.to_dict()
 
+    def _off_first(self, s: Any) -> None:
+        """Every laser off before the end waits for anything (a thread to join, up to 10 s; a recording to be written), and
+        nothing of the session lights one after it (its ``_stop`` is looked at under ``_emit_lock`` before each switch)."""
+        with s._emit_lock:
+            stop = getattr(s, "_stop", None)
+            if stop is not None:
+                stop.set()
+            self.st.devices.emitters_off()
+
+    def off_now(self) -> None:
+        """The session, if any, is about to be ended: its lasers go off before the caller waits for ``Studio._lock``. Only for
+        callers that then end whatever session is active under the lock, so none is left dark and half ended."""
+        s = self.session
+        if s is not None and s.active:
+            safe_call("switching the lasers off", lambda: self._off_first(s))
+
     def _end(self, s: CalibrationSession, keep: bool = False) -> None:
-        """Detach, stop, emitters off, cancel a solve, simulator back to the demo (under ``Studio._lock``)."""
+        """Every laser off; then detach, stop, emitters off again, cancel a solve, simulator back to the demo (under
+        ``Studio._lock``)."""
         st = self.st
+        safe_call("switching the emitters off first", lambda: self._off_first(s))
         try:
             try:
                 st.devices.detach()
@@ -2158,7 +2206,7 @@ class CalibrationManager:
                 safe_call("switching the emitters off", st.devices.emitters_off)
                 if getattr(s, "exposure_controlled", False):  # every end (save, cancel, lost device, app closing)
                     safe_call("putting the camera exposure back", st.devices.restore_exposure)
-        if s.kind == "focus":  # every laser off, confirmed by the board (or not: the ending notices say which)
+        if s.kind in ("focus", "sweep"):  # every laser off, confirmed by the board (or not: the ending notices say which)
             with s._emit_lock:
                 safe_call("switching the lasers off", s.switch_off)
         if s.kind == "focus":  # a laser's focus changed: its line may have moved (a notice only)
@@ -2178,6 +2226,7 @@ class CalibrationManager:
 
     def cancel(self) -> dict:
         st = self.st
+        self.off_now()
         with st._lock:
             s = self.session
             if s is None or not s.active:
@@ -2189,6 +2238,9 @@ class CalibrationManager:
             log.info("the cancelled calibration's views are kept in %s", folder)
         if s.kind == "focus":
             st.notify("info" if s.off_confirmed else "warn", s.ending_text(calib_focus.CANCELLED_WORDS))
+        elif s.kind == "sweep":
+            st.notify("info" if s.off_confirmed or "lasers" not in s.parts else "warn",
+                      s.ending_text(sweep.CANCELLED_WORDS, sweep.KEPT_WORDS if folder else ""))
         else:
             st.notify("info", "Calibration cancelled." + (" The views captured so far are kept on disk." if folder else ""))
         self.publish()
@@ -2200,8 +2252,10 @@ class CalibrationManager:
         s = self.session
         if s is None or not s.active:
             return
-        if kind == "pico" and s.kind not in ("imu", "focus"):  # laser focusing cannot go on without the board
-            self.st.notify("warn", "The control board disconnected: the lasers are off. Connect it again before "
+        if kind == "pico" and s.kind == "sweep" and s.state in ("solving", "result"):  # nothing is lit or recorded any more
+            return
+        if kind == "pico" and s.kind not in ("imu", "focus", "sweep"):  # laser focusing cannot go on without the board
+            self.st.notify("warn", f"The control board disconnected. {STILL_LIT_TEXT} Connect it again before "
                                    "you capture more views.")
             return
         folder = s.recording
@@ -2213,12 +2267,17 @@ class CalibrationManager:
                                                   " Connect the scanner again, then start the step again."))
             self.publish()
             return
+        if s.kind == "sweep":
+            self.st.notify("error", s.ending_text(sweep.LOST_WORDS, (sweep.KEPT_WORDS if folder else "") + sweep.AGAIN_AFTER_WORDS))
+            self.publish()
+            return
         self.st.notify("error", "The calibration was cancelled because the scanner stopped."
                                 + (" The views captured so far are kept on disk." if folder else "")
                                 + " Connect the scanner again, then start the step again.")
         self.publish()
 
     def shutdown(self) -> None:
+        self.off_now()
         with self.st._lock:
             s = self.session
             if s is not None and s.active:
@@ -2228,6 +2287,7 @@ class CalibrationManager:
         """The Pico trigger during a session (events thread): short = capture (IMU: start / stop), long = solve;
         laser focusing: short = the next laser."""
         s = self.session
+        pressed, self.pressed_at = self.pressed_at, None
         if s is None or not s.active:
             return
         try:
@@ -2237,6 +2297,20 @@ class CalibrationManager:
                     self.st.notify("info", calib_focus.LONG_PRESS_TEXT)
                 else:
                     self.focus_next()
+                return
+            if s.kind == "sweep":  # record and move: a press starts and stops the recording, but never gives up a result
+                state = s.state
+                if state == "result":
+                    self.st.notify("info", sweep.RESULT_PRESS_TEXT)
+                elif state == "solving":  # (sweep_record would wait for the lock, and the solve may be over by then)
+                    raise ApiError(409, *sweep.CANNOT_RECORD[state])
+                elif state == "armed" and s.screen_only:
+                    self.st.notify("info", sweep.SCREEN_PRESS_TEXT)
+                elif state in ("armed", "recording") and s.stopped_itself(pressed):  # the press was meant as Stop
+                    if state == "armed":  # (else the stop's own notice is on its way)
+                        self.st.notify("info", sweep.STOPPED_PRESS_TEXT)
+                else:
+                    (self.sweep_stop if state == "recording" else self.sweep_record)()
                 return
             if kind == "long":
                 if s.state in ("capturing", "result"):
@@ -2304,6 +2378,8 @@ class CalibrationManager:
 
     # ------------------------------------------------------------------ solve
     def solve(self) -> Any:
+        if self._sweep:
+            return sweep.solve(self)
         st = self.st
         # lock order Studio._lock -> _emit_lock (CalibrationSession.__init__): a brightness level being sent
         # lands first, then leaving capturing and the off come last; the Studio's lock only briefly
@@ -2462,6 +2538,8 @@ class CalibrationManager:
     def save(self, force: bool = False) -> dict:
         from ohs.app import capture
 
+        if self._sweep:
+            return calib_sweep_result.save(self, self.session, force)
         st = self.st
         with st._lock:
             s = self._active_or_409()

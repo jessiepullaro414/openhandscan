@@ -155,7 +155,7 @@ class PrintCheckBody(BaseModel):
 
 
 class CalibStartBody(BaseModel):
-    kind: Literal["stereo", "lasers", "imu", "check", "focus"]
+    kind: Literal["stereo", "lasers", "imu", "check", "focus", "sweep"]
 
 
 class FocusLaserBody(BaseModel):  # FEATURE_PLAN X4m: the laser to focus (a name of [lasers] lines)
@@ -1418,6 +1418,14 @@ def create_app(config: Any = None, *, projects_dir: Any = None, static_dir: Any 
     @app.post("/api/calibration/focus/next")
     def calib_focus_next() -> JSONResponse:
         return _json(st.calibration.focus_next())
+
+    @app.post("/api/calibration/sweep/record")
+    def calib_sweep_record() -> JSONResponse:
+        return _json(st.calibration.sweep_record())
+
+    @app.post("/api/calibration/sweep/stop")
+    def calib_sweep_stop() -> JSONResponse:
+        return _json(st.calibration.sweep_stop())
 
     @app.get("/api/calibration/views/{index}/thumb.jpg")
     def calib_thumb(index: int) -> Response:

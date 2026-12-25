@@ -174,7 +174,7 @@ The target is `"sim"` while the simulator is connected, and `"device"` otherwise
 ### Types
 
 ```ts
-type CalibKind = "stereo" | "lasers" | "imu" | "check";
+type CalibKind = "stereo" | "lasers" | "imu" | "check" | "focus" | "sweep";
 type CalibTarget = "device" | "sim";
 type SimScene = "demo" | "calib_stereo" | "calib_lasers" | "calib_imu" | "calib_check";
 
@@ -357,6 +357,8 @@ type CalibLive = {
 | `POST /api/calibration/cancel` | | `CalibSession` (idle). The captured views stay on disk. |
 | `POST /api/calibration/focus/laser` | `{name}` | `CalibSession`. Laser focusing only (*since 2026-12-14*, X4m): light this laser (a name of `[lasers] lines`) alone. 400 for an unknown name; 409 when focusing is not running or the board did not take the switch. |
 | `POST /api/calibration/focus/next` | | `CalibSession`. Laser focusing only: the current laser is accepted and the next one is lit; after the last one the step ends (`state` `"finished"`, every laser off). |
+| `POST /api/calibration/sweep/record` | | `CalibSession`. Record and move only (*since 2026-12-25*): start a recording, or another one that adds to those there (from `armed` or `result`). 409 with a reason and a way on: no control board, too little free space, no picture yet, already starting. |
+| `POST /api/calibration/sweep/stop` | | `CalibSession`. Record and move only: the recording is over; `solving` (its job: `job_id`), or back to `armed` / `result` when it was too short. |
 | `GET /api/calibration/views/{index}/thumb.jpg` | | small JPEG of the view's left image |
 | `GET /api/calibration/report.json` | | the engine's full report of the last solve |
 
@@ -3341,3 +3343,31 @@ type LightSummary = {
 - `config.toml`: `[live] mesh_worker` (default true): the preview mesh of a live scan is extracted in a worker process from a copy of the model; false extracts it in the app's process, as before 2026-12-15. `GET /api/scan` is unchanged.
 - `config.toml`: `[live] depth_ahead` (default false; FEATURE_PLAN X4q-5, 2026-12-15): the live loop begins the next frame's depth while the current frame is tracked and fused, and collects it in that frame's own turn. More frames a second, and every picture, pose and mesh update reaches the screen about one tracking step later (measured on the Radeon 680M: 12.9 to 15.4-15.9 frames a second, 80 to 130 ms). With it on, `dropped_frames` in the engine's `live_stats()` also counts a frame taken ahead and then not processed (a rewind, a pause, the scan's end); the recording has every frame either way.
 - Compaction: while the app is idle (no scan, calibration or job, none held) a recording's `.pgm` frames become PNG files in the background and `frames.csv` names them; anything starting stops it within a frame. While it is under way `meta.json` holds `compacting` {`pgm_frames`, `deleted`, `bytes_before`, `bytes_after`} and `frame_format` stays `"pgm"` or `"mixed"`; when done, `compacted` {`done`, `frames`, `bytes_before`, `bytes_after`, `when`, `unconverted`} and `frame_format` `"png"` (`"mixed"` when `unconverted` names frames that could not be read and were kept as they are). A reader that finds a listed frame file gone reads the same frame's other file.
+
+## The whole calibration from one recording (kind `sweep`, since 2026-12-25; the screen is not built yet)
+
+The board lies flat, the person records while moving slowly over it and follows one hint at a time; cameras, lasers and motion sensor come from the same pictures (`ohs/server/calib_sweep_session.py`,
+`calib_sweep_live.py`, `calib_sweep_result.py`; engine `ohs/app/calib_sweep.py`). It needs no calibration. Without a control board only the cameras are calibrated.
+
+- **States:** `armed` -> `recording` -> `solving` -> `result` (or `armed`) -> `saved`. A recording stops on `sweep/stop`, by itself when nothing is missing (after 40 s at the earliest; 10 s for one that adds), after 4 minutes, and on
+  a fault. Recordings are never deleted (`<scans>/calibration/sweep-*`, `calib_report_sweep.json` beside the newest).
+- **Routes:** `start {"kind": "sweep"}`, `sweep/record`, `sweep/stop`, `solve` (work the kept recordings out again, when `can_solve`), `save {force?}`, `cancel`, `report.json`, `POST /api/jobs/{id}/cancel`. The capture, view, auto,
+  imu, continue and focus routes give 409, and so does `POST /api/device/emitters` while it runs. Trigger: any press starts (from `armed`) or stops the recording; with a result it only says what to press, within 1.5 s of a recording
+  that stopped by itself it only says so, and after a solve that gave nothing to save the next recording is started on the screen.
+- **Lasers:** all together, on and off in turn every 0.35 s, only while recording, off again while only the turning is left. Every end and every fault switches them off before anything is waited for. A safety stop of the board, a
+  refused switch, or a PC that stood still for more than a second ends the recording; nothing lights them again until Record is pressed. Endings say "The lasers are off." only when the board confirmed it; when the board is lost: "If the lasers
+  are still lit after 2 seconds, unplug the scanner."
+- **Session** has `sweep: {parts: Part[], stage: "light" | "still" | "moving" | "turning" | null, say: string | null, recordings: string[], used: number, min_s, max_s, anew: boolean, redo: ("lasers" | "imu")[], waiting: boolean,
+  can_record: boolean, can_solve: boolean, lasers_off: boolean | null}`, `Part` = `"cameras" | "lasers" | "imu"`. `say`: why it is where it is (show it). `anew`: the next recording starts afresh; `redo`: it measures these parts anew and the older recordings serve the
+  rest; `waiting`: a result that can be saved is kept while something newer is recorded or worked out, and comes back when that ends without a new one. `lasers_off`: did the board
+  confirm the last off (`false`: warn); null while recording or without lasers.
+- **`calib` message** (10 a second): `{type, t, kind, state, image_size, fps, frame_t, sweep: {stage, seconds, min_s, max_s, hint, board: {left, right, seen}, distance_mm, tilt_deg, speed_px_s, too_fast, lasers_on, outline}}`, and while
+  recording `to_go, pictures, map: {left: number[9], right: number[9], want}` (rows from the top, share reached), `tilts: {left | right | up | down: {have, want}}`, `distances: {near | middle | far: {have, want}}`,
+  `lasers: [{name, label, near: boolean, far: boolean}]`, `turning: {have, want} | null`. `hint` is null, `{text, what: "ready" | "light" | "done"}`, `{text, what: "lighting", where: "dark" | "bright"}` or
+  `{text, part, what, where, distance, picture, have, want, region}`. Directions in `left`, `region` and `tilts` are the camera's; the texts are the person's (`upside_down` counted in). Previews `calib_left`, `calib_right`.
+- **Result:** a `CalibResult` (`good`, `usable`, `poor`, `failed`) with `parts: {[part]: {grade, ok, text}}`, `missing: [{part, what, text, ...}]`, `compared: string | null` and `worse: Part[]` (against the calibration in use, on the same
+  pictures), `saves: {now: Part[], anyway: Part[], kept: Part[]}`, `next: {anew: boolean, redo: Part[]}`, `notes?: string[]`.
+- **Save:** offer the plain Save whenever `saves.now` is not empty: it writes the good parts once the cameras are good, also when another part is not, and carries the older parts in `saves.kept` over to the new cameras.
+  With `force` it writes `saves.anyway`: every part that was solved, with its grade, but never a poor one in the place of an older one that can be carried over. `saved` also has `parts`; its `notes` say what was replaced, kept or
+  dropped. Swapped cameras are never saved.
+- `recording/meta.json` of such a recording: `purpose: "calib_sweep"`, `kinds: true` (each frame's light, `"dark"` or `"lasers"`), `pictures_between_lights` (left out near a switch), `camera_exposure`.

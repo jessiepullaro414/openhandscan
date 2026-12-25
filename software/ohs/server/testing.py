@@ -56,6 +56,9 @@ class ServerThread:
         return self
 
     def stop(self, timeout: float = 30.0) -> None:
+        studio = getattr(getattr(self.app, "state", None), "studio", None)
+        if studio is not None:  # as ohs.server.launcher.run_app does
+            studio.lights_out()
         self.server.should_exit = True
         self.thread.join(timeout)
         if self.thread.is_alive():

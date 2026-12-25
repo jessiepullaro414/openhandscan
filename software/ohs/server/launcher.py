@@ -226,6 +226,7 @@ def run_app(cfg: Any, *, host: str | None = None, port: int | None = None, windo
         interrupted = True
         echo("Stopping...")
     finally:
+        studio.lights_out()  # first: the server lets a request under way finish first (3 s)
         server.stop()
         studio.shutdown()
         with contextlib.suppress(Exception):

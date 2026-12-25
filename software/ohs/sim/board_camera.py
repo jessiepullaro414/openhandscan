@@ -22,6 +22,10 @@ therefore run end to end without hardware, and every result can be compared with
   loops seamlessly. The rotation is a :class:`~ohs.sim.trajectory.RotatingTrajectory` about a pivot
   just in front of the board (the scanner orbits it, so the board stays in view), scaled so that the
   rotation vector peaks at :data:`IMU_PEAK_DEG` about the camera x / y / z axes.
+* ``"sweep"``: the board lies still on the table and the scanner is moved over it by hand
+  (:class:`~ohs.sim.sweep_tour.SweepTour`), every laser line painted, the pictures smeared by the motion over
+  :data:`SWEEP_EXPOSURE_S`. It has no end and no fixed course: :meth:`SimBoardCamera.sweep_hint` tells the hand what the
+  app asks for, and :meth:`SimBoardCamera.restart` brings it back over the middle to hold still.
 
 **Rendering**, per raw camera (the method of :class:`ohs.calib.board.BoardViewRenderer`): the full
 printed page (:func:`~ohs.calib.board.render_charuco_page_image`: board, white margin, scale bar
@@ -96,7 +100,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import asdict
-from typing import Sequence
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -107,6 +111,7 @@ from ohs.sim.datasets import laser_calib_board_poses, stereo_calib_board_poses
 from ohs.sim.imu import ImuSimParams, so3_log_batch, synthesize_imu_arrays
 from ohs.sim.nominal import nominal_calibration, nominal_emitters, nominal_imu_calibration
 from ohs.sim.render import project_to_raw
+from ohs.sim.sweep_tour import SweepTour
 from ohs.sim.trajectory import RotatingTrajectory, StaticTrajectory, look_at
 from ohs.types import Event, ImuSample, LaserPlane, ScannerCalibration, StereoCalibration, StereoFrame
 
@@ -125,7 +130,9 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
-SCRIPTS = ("stereo", "lasers", "imu", "check")
+SCRIPTS = ("stereo", "lasers", "imu", "check", "sweep")
+SWEEP_EXPOSURE_S = 0.0156  # as the Lasers step's exposure on the real camera
+SWEEP_SMEAR = 6  # pictures averaged at most for the smear
 
 DWELL_S = 1.6  # board tours: time at each pose
 MOVE_S = 0.7  # board tours: time to move to the next pose
@@ -221,6 +228,34 @@ class SimFeed:
         """The script restarts at camera time ``start_cam_t`` (called by the camera)."""
         with self._lock:
             self._restarts.append(float(start_cam_t))
+
+
+class _SweepFeed:
+    """The motion sensor of the ``"sweep"`` script, made up with the hand's course (:class:`SimFeed`'s interface)."""
+
+    has_imu = True
+
+    def __init__(self, tour: SweepTour, imu: Any, t0: float, seed: int) -> None:
+        self._tour, self._imu, self._seed = tour, imu, int(seed)
+        self._t0 = float(t0)  # the host time of the course's time 0, as a motion sensor sample tells it
+        self._last = self._t0
+        self._params = ImuSimParams(gyro_bias=np.asarray(imu.gyro_bias, dtype=np.float64).copy())
+        self._lock = threading.Lock()
+
+    def poses(self, t: np.ndarray) -> np.ndarray:
+        return self._tour.poses(np.asarray(t) - self._t0 - self._imu.time_offset)
+
+    def take(self, until: float) -> tuple[list[ImuSample], list[Event]]:
+        with self._lock:
+            if until <= self._last:
+                return [], []
+            a = synthesize_imu_arrays(self, self._last, until, self._imu.R_ci, float(self._imu.time_offset), self._params,
+                                      seed=[self._seed, int(self._last * 1000)])
+            new = a["t_host"] > self._last
+            if new.any():
+                self._last = float(a["t_host"][new][-1])
+            return [ImuSample(float(a["t_host"][i]), float(a["t_device"][i]), a["gyro"][i].copy(), a["accel"][i].copy())
+                    for i in np.flatnonzero(new)], []
 
 
 # --------------------------------------------------------------------------- textures
@@ -554,7 +589,7 @@ class SimBoardCamera:
                  spec: CharucoSpec | None = None, paper: str = "letter", seed: int = 0, realtime: bool = True,
                  loop: bool = True, dwell_s: float | None = None, move_s: float | None = None,
                  t0: float = 100.0, lasers: int = 2, layout: str | None = None,
-                 lit_hold_s: float = LIT_HOLD_S, view_hold_s: float = 0.0) -> None:
+                 lit_hold_s: float = LIT_HOLD_S, view_hold_s: float = 0.0, habit: str = "good") -> None:
         if script not in SCRIPTS:
             raise ValueError(f"unknown script {script!r}; choose one of {SCRIPTS}")
         if not fps > 0:
@@ -575,7 +610,7 @@ class SimBoardCamera:
         if not lit_hold_s >= 0:
             raise ValueError("lit_hold_s must not be negative")
         self.lit_hold_s = float(lit_hold_s)
-        self._hold_frames = int(math.ceil(self.lit_hold_s * self.fps - 1e-6))
+        self._hold_frames = 0 if script == "sweep" else int(math.ceil(self.lit_hold_s * self.fps - 1e-6))
         if not view_hold_s >= 0:
             raise ValueError("view_hold_s must not be negative")
         self.view_hold_s = float(view_hold_s)
@@ -584,13 +619,18 @@ class SimBoardCamera:
         self.true_calibration = _true_calibration(self.image_size, lasers, layout)
         self._emitters = nominal_emitters(baseline=self.true_calibration.stereo.baseline, lasers=lasers, layout=layout)
         self.laser_names = tuple(_line_lasers(self._emitters))
-        self._lines = script in ("lasers", "check")
+        self._lines = script in ("lasers", "check", "sweep")
         self._exposure = LASER_EXPOSURE if self._lines else 1.0
         ppm = TEXTURE_PX_PER_MM * self.image_size[0] / 1280.0
         self._page = _Page(self.spec, self.paper, ppm, INK_DN * self._exposure, PAPER_DN * self._exposure)
         self._centre_b = np.array([0.5 * self.spec.size_mm[0], 0.5 * self.spec.size_mm[1], 0.0])
         self._poses: list[np.ndarray] = []
-        if script == "imu":
+        self._tour: SweepTour | None = None
+        if script == "sweep":
+            st = self.true_calibration.stereo
+            self._tour = SweepTour(st.K_rect, self.image_size, self.spec.size_mm, baseline=st.baseline, seed=self.seed, habit=habit)
+            self.period_s, self.loop = math.inf, False
+        elif script == "imu":
             self._traj, self._T_wb = _imu_trajectory(self.spec, self.seed)
             self.period_s = IMU_STILL_S + IMU_ROTATE_S + IMU_RETURN_S + IMU_END_STILL_S
         else:
@@ -602,10 +642,12 @@ class SimBoardCamera:
                 self._poses = laser_calib_board_poses(TOUR_POSES[script], self.true_calibration, spec_d, seed_p,
                                                       lasers=lasers, layout=layout)
             self.period_s = len(self._poses) * (self.dwell_s + self.move_s)
-        self.frames_per_pass = int(math.ceil(self.period_s * self.fps - 1e-6))
+        self.frames_per_pass = 1 << 62 if self._tour is not None else int(math.ceil(self.period_s * self.fps - 1e-6))
         self._time_offset = float(self.true_calibration.imu.time_offset)
-        self.feed = SimFeed(self._synthesize_imu(), self.period_s, self._time_offset, self.t0 + self._time_offset,
-                            self.loop)
+        if self._tour is not None:
+            self.feed: Any = _SweepFeed(self._tour, self.true_calibration.imu, self.t0, self.seed)
+        else:
+            self.feed = SimFeed(self._synthesize_imu(), self.period_s, self._time_offset, self.t0 + self._time_offset, self.loop)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)  # view_outcome() wakes a reader waiting for the app
         # holding each pose until the view is taken (view_hold_s): what the app said, and the current dwell
@@ -661,7 +703,7 @@ class SimBoardCamera:
         w, h = self.image_size
         return {"backend": "sim", "script": self.script, "width": 2 * w, "height": h, "fps": self.fps, "fourcc": "",
                 "synced": True, "open": self._open, "loop": self.loop, "realtime": self.realtime,
-                "period_s": self.period_s}
+                "period_s": self.period_s if math.isfinite(self.period_s) else None}
 
     def set_exposure(self, value: float) -> None:
         log.debug("SimBoardCamera ignores set_exposure(%s)", value)
@@ -767,9 +809,18 @@ class SimBoardCamera:
             return self.laser_names if self._lit is None else self._lit
 
     def restart(self) -> None:
-        """Start the script again at script time 0 with the next frame (the virtual clock keeps running)."""
+        """Start the script again at script time 0 with the next frame (the virtual clock keeps running); ``"sweep"``: the
+        hand comes back over the board's middle and holds still."""
+        if self._tour is not None:
+            self._tour.restart()
+            return
         with self._lock:
             self._restart_pending = True
+
+    def sweep_hint(self, entry: dict | None) -> None:
+        """What the app asks for (``"sweep"``): the hand goes there next."""
+        if self._tour is not None:
+            self._tour.hint(entry)
 
     def phase(self) -> str:
         """Phase at the latest frame: ``"dwell 3/16"`` / ``"move"`` (tours), ``"still"`` / ``"rotate"`` /
@@ -861,6 +912,8 @@ class SimBoardCamera:
 
     def _script_pose(self, s: float) -> tuple[np.ndarray, str]:
         """``(T_cb, phase)`` at script time ``s`` in ``[0, period_s)``."""
+        if self._tour is not None:
+            return self._tour.T_cb(s)[0], "sweep"
         if self.script == "imu":
             T_cb = invert_se3(self._traj.pose(s)) @ self._T_wb
             if s < IMU_STILL_S:
@@ -893,7 +946,7 @@ class SimBoardCamera:
 
     def _ensure_renderers(self) -> None:
         if self._renderers is None:
-            self._renderers = _Renderers(self.true_calibration.stereo, self._page, imu_scene=self.script == "imu",
+            self._renderers = _Renderers(self.true_calibration.stereo, self._page, imu_scene=self.script in ("imu", "sweep"),
                                          board_centre=self._centre_b[:2], exposure=self._exposure, seed=self.seed)
 
     def _render(self, index: int, T_cb: np.ndarray, t_cam: float) -> StereoFrame:
@@ -904,6 +957,26 @@ class SimBoardCamera:
         jitter = float(np.clip(rng.normal(0.0, JITTER_S), -3 * JITTER_S, 3 * JITTER_S))
         seeds = rng.integers(1, 2**31 - 1, size=2)
         lit = self.lit
+        if self._tour is not None:
+            left, right = self._smeared(r, index / self.fps, lit, seeds)
+            return StereoFrame(int(index), float(t_cam + jitter), left, right)
         stripes = [self._stripe(name, T_cb) for name in self.laser_names if name in lit] if self._lines else []
         left, right = (r.render(view, T_cb, stripes, int(sd)) for view, sd in zip(r.views, seeds))
         return StereoFrame(int(index), float(t_cam + jitter), left, right)
+
+    def _smeared(self, r: _Renderers, s: float, lit: tuple[str, ...], seeds: np.ndarray) -> list[np.ndarray]:
+        """Both pictures at course time ``s``, averaged over the exposure (:data:`SWEEP_EXPOSURE_S`)."""
+        e = 0.5 * SWEEP_EXPOSURE_S
+        m = int(np.clip(math.ceil(self._tour.px_moved(s - e, s + e) / 0.8), 1, SWEEP_SMEAR))
+        T = self._tour.T_cb(s - e + (np.arange(m) + 0.5) / m * 2 * e)
+        rng = np.random.default_rng([self.seed, int(seeds[0])])
+        out = []
+        for view in r.views:
+            acc = np.zeros(self.image_size[::-1], np.float32)
+            for Tk in T:
+                acc += r.render(view, Tk, [self._stripe(n, Tk) for n in self.laser_names if n in lit], int(rng.integers(1, 2**31 - 1)))
+            acc /= m
+            if m > 1:  # the averaged noise back to one picture's
+                acc += rng.standard_normal(acc.shape, np.float32) * float(NOISE_DN * math.sqrt(1.0 - 1.0 / m))
+            out.append(cv2.convertScaleAbs(acc))
+        return out

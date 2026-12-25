@@ -111,7 +111,7 @@ def _lower(busy: Any) -> str:
     return s[:1].lower() + s[1:]
 
 SOURCES = ("camera", "replay", "sim")
-SIM_SCENES = ("demo", "calib_stereo", "calib_lasers", "calib_imu", "calib_check")
+SIM_SCENES = ("demo", "calib_stereo", "calib_lasers", "calib_imu", "calib_check", "calib_sweep")
 IMU_HISTORY_S = 1.0
 REPLAY_LOOKAHEAD_S = 0.05
 LONG_PRESS_S = 1.0
@@ -152,6 +152,8 @@ def sim_board_camera(script: str, cfg: Any, **kw: Any) -> Any:
         # board pose is held a second longer (and the virtual operator holds the board still while
         # the lasers take turns: SimBoardCamera's lit_hold_s)
         kw.setdefault("dwell_s", DWELL_S + 1.0)
+    if script == "sweep":  # recorded while moving: the engine looks at 15 pictures a second
+        kw.setdefault("fps", 15.0)
     return SimBoardCamera(script, spec=cfg.board.spec(), paper=cfg.board.paper, lasers=sim_lasers(cfg), **kw)
 
 
@@ -260,6 +262,10 @@ class _Connection:
     temp_lock: threading.Lock = field(default_factory=threading.Lock)
     opened_t: float = field(default_factory=time.monotonic)  # when this connection was made
     warm_state: tuple | None = None  # the warm-up's last ("warming" / "settled", time.monotonic()): its hysteresis
+
+
+#: said when the board is gone or took nothing: the app cannot know, and the board's own watchdog needs 1.5 s
+STILL_LIT_TEXT = "If the lasers are still lit after 2 seconds, unplug the scanner."
 
 
 def _firmware_stops(pico: Any) -> int:
@@ -378,6 +384,7 @@ class DeviceManager:
         self.demo_job: Any = None
         self.last_error: str | None = None
         self._t_down: float | None = None
+        self.pressed_at: float | None = None  # when the trigger went down last (time.monotonic)
         self._closed = False
 
     # ------------------------------------------------------------------ factories
@@ -1083,10 +1090,18 @@ class DeviceManager:
         self._emitters_off()
         self._on_change()
 
-    def emitters_to(self, levels: tuple[float, float, float], only=None, quiet: bool = False) -> bool:
+    def lights_out(self) -> None:
+        """The app is closing: everything off now, and nothing (a scan, a step, the self-test) switches it on again."""
+        pico = getattr(self._conn, "pico", None)
+        if hasattr(pico, "stay_dark"):
+            safe_call("keeping the lasers off", pico.stay_dark)
+        self.emitters_off()
+
+    def emitters_to(self, levels: tuple[float, float, float], only=None, quiet: bool = False, tell: bool = True) -> bool:
         """Emitters to ``levels`` (a calibration profile); ``only``: the laser channels to light
         (``ohs.devices.pico.LASER_CHANNELS``), the others off. False (no error) without a Pico.
-        ``quiet``: a failure is logged only, no notice (the laser step's own brightness changes)."""
+        ``quiet``: a failure is logged only, no notice (the laser step's own brightness changes). ``tell`` False: the
+        device state is not published (a sweep switches the lasers three times a second)."""
         c = self._conn
         if c is None or c.pico is None or not getattr(c.pico, "connected", False):
             return False
@@ -1102,7 +1117,8 @@ class DeviceManager:
                 self._notify("warn", _not_on_words(e))
             return False
         finally:
-            self._on_change()
+            if tell:
+                self._on_change()
 
     def scan_emitters_on(self, mode: str) -> None:
         """Emitters to the scan levels (``[emitters]`` scan profile, or the levels set during this scan)."""
@@ -1128,6 +1144,11 @@ class DeviceManager:
         if not getattr(c.pico, "laser_wired", False) or getattr(c.pico, "per_laser", True):
             return None
         return str((getattr(c.pico, "hello", None) or {}).get("version") or "?")
+
+    def firmware_stops(self) -> int:
+        """How many times the connected control board switched its emitters off by itself (:func:`_firmware_stops`)."""
+        c = self._conn
+        return _firmware_stops(None if c is None else c.pico)
 
     def pico_per_laser(self) -> bool:
         """Is a Pico connected whose firmware sets each laser on its own (1.2.0+)?"""
@@ -1174,7 +1195,7 @@ class DeviceManager:
                 else:
                     self._notify("warn", "The new laser brightness could not be set. Check the USB cable of the "
                                          "control board." if not rewired else
-                                 "The new laser wiring could not be set, so the lasers are off. Check the USB cable "
+                                 f"The new laser wiring could not be set. {STILL_LIT_TEXT} Check the USB cable "
                                  "of the control board, and its firmware (1.2.0 or later).")
         self._on_change()
 
@@ -1301,8 +1322,8 @@ class DeviceManager:
                 stops_seen = stops
             if not getattr(pico, "connected", True):
                 log.warning("the Pico disconnected: %s", getattr(pico, "error", None) or "no reason given")
-                self._report_lost(conn, "pico", "The control board disconnected, so the lasers are off. Check "
-                                                "its USB cable, then press Connect again.")
+                self._report_lost(conn, "pico", f"The control board disconnected. {STILL_LIT_TEXT} Check its "
+                                                "USB cable, then press Connect again.")
                 return
             conn.stop.wait(0.005)
 
@@ -1353,6 +1374,7 @@ class DeviceManager:
         if control and event.kind == "button":
             if event.value == "down":
                 self._t_down = float(event.t_host)
+                self.pressed_at = time.monotonic()
             elif event.value == "up" and self._t_down is not None:
                 held = float(event.t_host) - self._t_down
                 self._t_down = None

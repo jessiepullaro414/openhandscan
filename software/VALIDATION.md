@@ -13552,6 +13552,34 @@ Both fail, so neither is in the program. The smooth bend is dropped. The free on
 one recording with the sheet loose and one with it glued to glass, with a rule that leaves out the angle between the cameras (that moves by itself; its spread did not shrink).
 **Not shown:** the true focal length, and that the board is why scans read small: solved flat, the eight are off both ways (-1.7 to +1.9 %).
 
+## The whole calibration from one recording: the server's part (no screen yet, 2026-12-25)
+
+**On the simulator only: no real board, laser or hand has met it.** All lasers go on and off in turn (0.35 s each) while the person moves; each picture's light is told from its own time, and pictures from 40 ms before to 80 ms after a switch
+are not recorded. One hint at a time; it stops by itself. Rules set before the numbers:
+
+| rule | result |
+|---|---|
+| 1 ten simulated sessions stop by themselves and come out good | yes: after 83 to 150 s, nine at the first try, one after 10 s more. Batches before these ten each showed a fault, mended, then new seeds |
+| 2 five bad ones (too fast, too far, never tilted, no turning, one side only) | yes: each named, none called good, none stopped by itself |
+| 3 the live counting costs no picture | yes: 0 lost in 60 s at 60 a second. At 2 looks a second (a slow PC): 3 of 3 good, after a mend |
+| 4 cancel, a lost scanner or board, a full disk, an error, in every state | yes |
+
+- **An independent review said "not ready for the real lasers"**, 13 findings, all mended with a test seen failing first. The two that mattered most:
+  after Cancel, Disconnect or closing the app the lasers stayed lit until the recording was written (0.1 s, 16.9 s with a hanging disk); and they came on again after the board's own safety stop.
+  **Today's Lasers, Check and Focus steps had the first one too** (2.0 to 2.2 s behind a busy thread). Every end of every step now switches off first: under 0.15 s.
+- **A second review of the lasers alone** found six more, mended the same way. In today's app too: Cancel, Disconnect and closing waited for whatever the app was busy with (no limit; closing up to about 13 s)
+  before the off; "the lasers are off" was said when the board was gone and nobody could know; and an off answered by the late reply to an earlier on counted as done, so the board's 1.5 s watchdog was held off. Now the
+  off goes first, a closing app lights nothing more, a running scan included, and the words say what to do. A PC that slept while the lasers were dark lit them again on waking: no longer. The reviewer's 28 probes pass.
+- **A late answer of the board** (54 ms at the median, 119 at most, with a busy PC) gave pictures the wrong light; none at 5, 20, 50, 120 and 200 ms now.
+- After the mends: five new sessions, four good at the first try, one after 16 s more; one of the four ran to the 4 minutes, because the live list could not tell the two upright lasers apart. Mended; five more: 5 of 5, 91 to 121 s; two more after the last mends, 98 and 141 s.
+- **A fault of the engine, found here:** a slow steady turn passed for "still" in the solves that judge the motion sensor, so "hold still" was asked for however long the turning: 3 of 36 made-up cases good before, 42 of 42 after.
+- A laser's end that was recorded but not among the engine's chosen pictures is looked for before it is asked for again. The 14 real recordings come out the same with both changes.
+- A part that does not come out no longer costs the good ones: cameras and lasers can be saved when the motion sensor does not match.
+
+**Open.** The motion sensor fails in five of the seven real recordings (made for another step). One that sits loose by 3 deg is called good (0.05 deg, bar 0.15); 15 deg is found. Lasers saved here are moved over by a later Cameras step, not
+worked out again. Working out 100 s of recording takes 2 to 3 minutes on the mini PC. "Work it out" in today's Lasers and Check steps still waits for another request before
+its off. The 40 and 80 ms and the light labels are to be checked first on the real scanner.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

@@ -615,9 +615,10 @@ class Recorder:
         self._thread = threading.Thread(target=self._run, name="ohs-recorder", daemon=True)
         self._thread.start()
 
-    def put_frame(self, frame: StereoFrame) -> bool:
+    def put_frame(self, frame: StereoFrame, light: str | None = None) -> bool:
         """Queue one frame; never blocks. False when it was not taken: the recorder is closed, or the
-        recording stopped (this frame would have gone past the budget, or an earlier one did)."""
+        recording stopped (this frame would have gone past the budget, or an earlier one did). ``light``: what light the
+        frame holds (``ohs.io.recording.FRAME_KINDS``), for a recorder made with ``kinds`` in its ``meta``."""
         if self._closed:
             return False
         nb = _frame_bytes(frame)
@@ -634,7 +635,7 @@ class Recorder:
             self._held_bytes += nb
             self.max_held_bytes = max(self.max_held_bytes, self._held_bytes)
             self._n_put += 1
-            self._q.put(("f", frame))
+            self._q.put(("f", frame if light is None else (frame, light)))
         if not self._backlog_warned and self.backlog > self.BACKLOG_WARN:
             self._backlog_warned = True
             _say_off_thread(logging.WARNING, "recording %s: %d frames are waiting to be written (PNG encoding is behind "
@@ -707,9 +708,10 @@ class Recorder:
             kind, x = item
             try:
                 if kind == "f":
+                    x, light = x if isinstance(x, tuple) else (x, None)
                     n0 = self.writer.n_handed
                     try:
-                        self.writer.write_frame(x)  # waits while the writer has too many frames in flight
+                        self.writer.write_frame(*((x,) if light is None else (x, light)))  # waits while the writer has too many frames in flight
                     except Exception:
                         if self.writer.n_handed == n0:  # it never reached the writer: not written
                             self._n_raised += 1
@@ -1348,7 +1350,8 @@ class LiveSession:
                 if self.gui:
                     self.flash(msg, 10.0)
             elif kind in ("error", "pico-lost"):
-                text = msg if kind == "error" else f"Pico disconnected ({msg}); emitters are off"
+                text = msg if kind == "error" else (f"Pico disconnected ({msg}). If the lasers are still lit after 2 seconds, "
+                                                        "unplug the scanner")
                 self.result.error = text
                 self.echo(f"error: {text}")
                 self.finish(text)

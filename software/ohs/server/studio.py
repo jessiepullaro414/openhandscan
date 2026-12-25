@@ -63,6 +63,7 @@ from typing import Any
 from ohs import __version__
 from ohs.app.live import (add_late_finish_listener, recording_unfinished, remove_late_finish_listener,
                           unfinished_recordings)
+from ohs.server import calib_sweep_session as calib_sweep
 from ohs.server.calibration import CalibrationManager
 from ohs.server.demo import default_demo_dir
 from ohs.server.devices import DeviceManager
@@ -262,6 +263,7 @@ class Studio:
             return
         self._shut = True
         log.info("shutting down")
+        self.lights_out()  # before anything is waited for
         safe_call("stopping the compaction", lambda: self.compactor.close(timeout=10.0))  # first: within a frame
         self._aim = None  # the device's shutdown switches them off
         with self._lock:
@@ -275,6 +277,12 @@ class Studio:
         for th in self._threads:
             join_thread(th, 3.0)
         self.app_log.stop()
+
+    def lights_out(self) -> None:
+        """The app is closing: every laser off at once, without a lock or a wait before it, and nothing lights one again. The
+        scan or calibration that had them is ended by :meth:`shutdown`, which always follows."""
+        self.calibration.off_now()
+        safe_call("switching the lasers and dots off", self.devices.lights_out)
 
     # ------------------------------------------------------------------ messages
     def notify(self, level: str, message: str) -> None:
@@ -439,10 +447,12 @@ class Studio:
 
     # ------------------------------------------------------------------ device events
     def _device_lost(self, kind: str, message: str) -> None:
+        if kind != "pico":  # it ends a calibration (on_device_lost), which may have to wait for the lock
+            self.calibration.off_now()
         self._events.put(("lost", kind, message))
 
     def _trigger(self, kind: str) -> None:
-        self._events.put(("trigger", kind, ""))
+        self._events.put(("trigger", kind, self.devices.pressed_at))
 
     def _event_loop(self) -> None:
         while not self._stop.is_set():
@@ -455,6 +465,7 @@ class Studio:
                 if ev == "lost":
                     self._handle_lost(kind, msg)
                 elif ev == "trigger":
+                    self.calibration.pressed_at = msg
                     self._handle_trigger(kind)
                 elif ev == "record_stopped":
                     self._handle_record_stopped(kind, msg)
@@ -647,6 +658,7 @@ class Studio:
         return 200, self.devices.state()
 
     def disconnect(self) -> dict:
+        self.calibration.off_now()
         with self._lock:
             self._aim = None
             if self.session is not None and self.session.active:
@@ -659,6 +671,8 @@ class Studio:
                     log.info("the cancelled calibration's views are kept in %s", folder)
                 if s is not None and s.kind == "focus":  # laser focusing calibrates nothing (X4m)
                     self.notify("info", s.ending_text("Laser focusing ended because the scanner was disconnected."))
+                elif s is not None and s.kind == "sweep":
+                    self.notify("info", s.ending_text(calib_sweep.DISCONNECTED_WORDS, calib_sweep.KEPT_WORDS if folder else ""))
                 else:
                     self.notify("info", "Calibration cancelled: the scanner was disconnected."
                                         + (" The views captured so far are kept on disk." if folder else ""))
@@ -673,6 +687,8 @@ class Studio:
             c = self.calibration.session
             if c is not None and c.active and c.kind == "focus":  # one laser at a time while focusing (X4m)
                 raise ApiError(409, "Laser focusing has the lasers: finish or cancel it first.")
+            if c is not None and c.active and c.kind == "sweep":  # on and off in turn while it records
+                raise ApiError(409, calib_sweep.LASERS_BUSY_TEXT)
             self._aim = None  # levels set by hand are never timed out: cleared before they go out
             s = self.session
             state = s.state if s is not None else "idle"

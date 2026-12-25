@@ -90,6 +90,19 @@ def test_window_close_stops_everything_and_saves_the_scan(tmp_path):
     assert scan["id"] == wv.result["sid"] and scan["status"] == "recorded" and scan["n_frames"] > 0
 
 
+def test_closing_switches_the_lasers_off_before_the_web_server_stops(tmp_path, monkeypatch):
+    """The server lets a request under way finish for up to 3 s: the lasers of a calibration or a scan were lit meanwhile."""
+    from ohs.server import launcher
+    from ohs.server.studio import Studio
+
+    order: list[str] = []
+    for cls, name in ((Studio, "lights_out"), (launcher._Server, "stop"), (Studio, "shutdown")):
+        real = getattr(cls, name)
+        monkeypatch.setattr(cls, name, lambda self, *a, real=real, name=name: (order.append(name), real(self, *a))[1])
+    run_app(_cfg(tmp_path), port=free_port(), window=True, echo=lambda s: None, webview_module=FakeWebview(), **_dirs(tmp_path))
+    assert order[:2] == ["lights_out", "stop"] and "shutdown" in order
+
+
 def test_no_window_runs_until_ctrl_c(tmp_path):
     port = free_port()
     seen: dict = {}

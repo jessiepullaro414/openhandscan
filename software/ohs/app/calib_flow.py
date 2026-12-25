@@ -57,7 +57,7 @@ from ohs.calib.stereo import calibrate_stereo, rectification_check
 from ohs.geometry import pixels_to_rays, ray_plane_intersect, rotation_angle_deg
 from ohs.io.recording import RecordingReader
 from ohs.track.imu_prior import GyroPredictor
-from ohs.types import ImuCalibration, LaserPlane, ScannerCalibration, StereoCalibration
+from ohs.types import ImuCalibration, LaserPlane, ScannerCalibration, StereoCalibration, StereoFrame
 from ohs.vision.laser import (LINE_NAMES, LaserParams, extract_laser_lines, is_line_name, line_family, lines_per_family,
                               sheet_report, stereo_check)
 from ohs.vision.rectify import Rectifier
@@ -231,6 +231,30 @@ def _stereo_filter(obs: LaserBoardObservation, lines_r, K: np.ndarray, baseline:
     return counts
 
 
+def observe_laser_frame(f: StereoFrame, rect: Rectifier, spec: CharucoSpec, lp: LaserParams, *, names: Sequence[str] = LINE_NAMES,
+                        region: str = "margin", paper: str = "letter", margin_mm: float = 5.0, stereo_validate: bool = True,
+                        lit: dict | None = None) -> tuple[LaserBoardObservation | None, dict]:
+    """One frame's board observation with its laser lines (None without the board) and its row
+    (:func:`laser_observations_from_recording`). ``lit``: the one laser lit in it."""
+    K = rect.K
+    left_r, right_r = rect.rectify(f.left, f.right)
+    lines = extract_laser_lines(left_r, lp)
+    row: dict = {"index": int(f.index), "board": False}
+    if lit is not None:
+        row.update(lit=str(lit["laser"]), view=int(lit["view"]))
+    obs = make_observation(left_r, K, spec, lines.as_dict(), margin_mm, region=region, paper=paper)
+    if obs is not None:
+        obs.baseline_mm = float(rect.baseline)
+        if lit is not None:
+            obs.lit = str(lit["laser"])
+        row.update(board=True, n_corners=obs.n_corners, reproj_rms_px=obs.reproj_rms_px)
+        if stereo_validate:
+            lines_r = extract_laser_lines(right_r, lp)
+            row["stereo_kept"] = {n: list(c) for n, c in _stereo_filter(obs, lines_r, K, rect.baseline, lp.stereo_tol_px).items()}
+        row["points"] = _point_counts(obs, K, _line_names(names) or list(LINE_NAMES))
+    return obs, row
+
+
 def laser_observations_from_recording(
     rec_path: str | Path,
     calib: ScannerCalibration,
@@ -276,22 +300,9 @@ def laser_observations_from_recording(
             if progress is not None:
                 progress(k, len(positions))
             continue  # a view with every laser on: the guide's frame, not used for the planes
-        lpf = lp if lit is None else lp_one
-        left_r, right_r = rect.rectify(f.left, f.right)
-        lines = extract_laser_lines(left_r, lpf)
-        row: dict = {"index": int(f.index), "board": False}
-        if lit is not None:
-            row.update(lit=str(lit["laser"]), view=int(lit["view"]))
-        obs = make_observation(left_r, K, spec, lines.as_dict(), margin_mm, region=region, paper=paper)
+        obs, row = observe_laser_frame(f, rect, spec, lp if lit is None else lp_one, names=names, region=region, paper=paper,
+                                       margin_mm=margin_mm, stereo_validate=stereo_validate, lit=lit)
         if obs is not None:
-            obs.baseline_mm = float(rect.baseline)
-            if lit is not None:
-                obs.lit = str(lit["laser"])
-            row.update(board=True, n_corners=obs.n_corners, reproj_rms_px=obs.reproj_rms_px)
-            if stereo_validate:
-                lines_r = extract_laser_lines(right_r, lpf)
-                row["stereo_kept"] = {n: list(c) for n, c in _stereo_filter(obs, lines_r, K, rect.baseline, lp.stereo_tol_px).items()}
-            row["points"] = _point_counts(obs, K, _line_names(names) or list(LINE_NAMES))
             observations.append(obs)
         per_frame.append(row)
         if progress is not None:

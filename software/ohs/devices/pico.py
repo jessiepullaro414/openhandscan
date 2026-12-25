@@ -408,6 +408,7 @@ class Pico:
         # lost): no fast heartbeat after an off whose reply was lost, until an EMIT succeeds, so the firmware's 1.5 s
         # watchdog can switch them off; the idle HB (every 3 s) and an alternating schedule's heartbeats still go out
         self._off_requested = False
+        self._stay_dark = False
         self._emit_call_lock = threading.Lock()  # one set_emitters at a time: its flag set, request and clear
         self._warned_old_firmware = False
         self._alt: AltSchedule | None = None
@@ -745,6 +746,8 @@ class Pico:
             return reply.split()[2:2 + n] == want
 
         with self._emit_call_lock:  # so that another call's success cannot clear this off's _off_requested
+            if self._stay_dark and any(req):
+                raise PicoError("the app is closing, so nothing is switched on any more")
             if not any(req):
                 self._off_requested = True  # no fast heartbeat until an EMIT succeeds (see _maint_loop)
             line, _, _ = self._request("EMIT " + " ".join(want), "OK EMIT", accept=echoes_request)
@@ -766,10 +769,17 @@ class Pico:
                 self._levels = tuple(got[pos[families.index(k)]] if k in families else got[k]  # type: ignore[assignment]
                                      for k in (0, 1)) + (got[2],)
             self._only = None if only is None else tuple(only)
+            if any(got) and not any(req):  # a late answer to the command before, and none to this off: it is not confirmed
+                raise PicoError(f"the board answered {line!r} to an off")
             self._off_requested = False
 
     def all_off(self) -> None:
         self.set_emitters(0, 0, 0)
+
+    def stay_dark(self) -> None:
+        """From now on nothing is switched on through this connection (the app is closing); switch off after it."""
+        with self._emit_call_lock:  # a level being set lands first, so the off comes last
+            self._stay_dark = True
 
     def start_imu(self, rate_hz: int | None = None) -> None:
         """Start streaming at ``rate_hz`` (104/208/416/833; default ``params.imu_rate_hz``)."""

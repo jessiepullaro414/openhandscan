@@ -82,7 +82,8 @@ from ohs.types import ImuCalibration, ScannerCalibration, StereoCalibration
 from ohs.vision.laser import LINE_NAMES
 
 __all__ = ["CamerasMoved", "SweepView", "SweepScan", "SweepResult", "REFUSED", "scan_recording", "solve_sweep", "choose_views",
-           "missing_views", "judge_cameras", "compare_cameras", "check_same_setup", "place_views", "coverage"]
+           "missing_views", "judge_cameras", "compare_cameras", "check_same_setup", "place_views", "coverage",
+           "tell_speed", "refuse_blurred"]
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +110,7 @@ SMEAR_S = 0.2  # a look without the board this close to one too fast: three look
 LOOK_HZ = 15.0  # 4 of 60 frames: more are near copies; the motion sensor's solver compares poses 0.1 s apart
 CHOSEN_VIEWS = 60  # calib_flow.stereo_from_recording max_views
 LASER_VIEWS = 60  # per light (all lasers together, or each laser lit alone); from 30 two sheets of a family were mixed up once
+LASER_END_LOOKS = 40  # looks at a laser's missing end tried besides the chosen ones
 MIN_GAP_S = 0.2  # two chosen views are at least this far apart in time
 STRETCH_S = 5.0
 MIN_STRETCHES = 8
@@ -132,6 +134,7 @@ QUARTERS_PCT = 0.3
 MIN_TOLD = 8  # views a recording or a quarter needs before its rows and length are compared with another's
 SCATTERS = 2.0  # "worse than the calibration in use": by more than two standard errors of the difference (compare_cameras)
 FAST_SHARE = 0.5  # the lasers: most of the lit looks moved too fast
+MAX_OFFSET_S = 0.2  # calibrate_imu_camera's own
 MIN_SAMPLES = 200  # motion sensor readings the solver needs (calibrate_imu_camera)
 CLOCK_GAP_S = 1.0  # between two recordings on the motion sensor's one time axis: more than the solver takes for one run
 IMU_EDGE_S = 0.2  # poses this close to an end of a recording's readings are not used: the time offset may be that large
@@ -194,6 +197,7 @@ class SweepScan:
     imu: dict[str, np.ndarray]
     seconds: float  # the time it took
     imu_dropped: int = 0  # motion sensor readings without a time or a number
+    without: tuple[str, ...] = ()  # parts this recording is not used for ("lasers": its lit looks were no good; its cameras' are)
 
     @property
     def good(self) -> list[SweepView]:
@@ -365,9 +369,28 @@ def scan_recording(rec_path: str | Path, spec: CharucoSpec, *, rec: int = 0, hz:
             if progress is not None:
                 progress("look", (k + 1) / len(looks))
     for a, v, b in zip([None, *views[:-1]], views, [*views[1:], None]):
-        told = [x for x in (_speed(a, v, size[0]), _speed(v, b, size[0])) if x[0] is not None]
-        if told:
-            v.slow, v.speed_px_s = all(ok for ok, _ in told), max(speed for _, speed in told)
+        tell_speed(a, v, b, size[0])
+    refuse_blurred(views)
+    refused.update(v.refused for v in views if v.refused is not None)
+    imu = reader.imu_arrays()
+    told = np.isfinite(imu["t_host"]) & np.isfinite(imu["gyro"]).all(axis=1)
+    scan = SweepScan(str(reader.path), size, reader.meta, views, dict(refused), len(t), {k: a[told] for k, a in imu.items()},
+                     time.perf_counter() - start, int((~told).sum()))
+    log.info("sweep %s: %d of %d looks can be used (%s), %.0f s", reader.path, len(scan.good), len(looks),
+             ", ".join(f"{k} {n}" for k, n in refused.items() if n), scan.seconds)
+    return scan
+
+
+def tell_speed(a: SweepView | None, v: SweepView, b: SweepView | None, width: int) -> None:
+    """``v.slow`` and ``v.speed_px_s`` from the looks before and after it (None: there is none)."""
+    told = [x for x in (_speed(a, v, width), _speed(v, b, width)) if x[0] is not None]
+    if told:
+        v.slow, v.speed_px_s = all(ok for ok, _ in told), max(speed for _, speed in told)
+
+
+def refuse_blurred(views: Sequence[SweepView]) -> None:
+    """Refuse the looks whose corners are smeared (module docstring, 1); ``views``: one recording's, in time order, each with
+    what its corners say (:func:`_shows`) as ``refused``."""
     still = [v.edge_px for v in views if v.refused is None and v.slow and v.edge_px is not None]
     limit = max(MAX_EDGE_PX, float(np.median(still)) + BLUR_PX) if len(still) >= MIN_SLOW else MAX_EDGE_PX
     for v in views:
@@ -378,14 +401,6 @@ def scan_recording(rec_path: str | Path, spec: CharucoSpec, *, rec: int = 0, hz:
         if v.refused in ("no_board", "one_picture_only", "too_few_corners") and len(smeared):
             if np.abs(smeared - v.t).min() <= SMEAR_S:
                 v.refused = "too_fast"
-    refused.update(v.refused for v in views if v.refused is not None)
-    imu = reader.imu_arrays()
-    told = np.isfinite(imu["t_host"]) & np.isfinite(imu["gyro"]).all(axis=1)
-    scan = SweepScan(str(reader.path), size, reader.meta, views, dict(refused), len(t), {k: a[told] for k, a in imu.items()},
-                     time.perf_counter() - start, int((~told).sum()))
-    log.info("sweep %s: %d of %d looks can be used (%s), %.0f s", reader.path, len(scan.good), len(looks),
-             ", ".join(f"{k} {n}" for k, n in refused.items() if n), scan.seconds)
-    return scan
 
 
 # --------------------------------------------------------------------------- 2. choosing
@@ -984,7 +999,7 @@ def _laser_advice(name: str, why: Sequence[str]) -> list[dict]:
 def _too_fast(scans: Sequence[SweepScan]) -> list[dict]:
     """``slower`` for the lasers when most of the lit looks that show the board were not slow. Sharp corners are enough for
     the cameras, but a laser line and the corners beside it are read at the lasers' longer exposure (:func:`_speed`)."""
-    lit = [v for s in scans for v in s.views if v.light != "none" and v.refused in (None, "too_fast", "blurred")]
+    lit = [v for s in scans if "lasers" not in s.without for v in s.views if v.light != "none" and v.refused in (None, "too_fast", "blurred")]
     share = 1.0 - sum(v.refused is None and bool(v.slow) for v in lit) / max(1, len(lit))
     return [{"part": "lasers", "what": "slower", "have": round(share, 2), "want": FAST_SHARE}] if lit and share > FAST_SHARE else []
 
@@ -992,12 +1007,32 @@ def _too_fast(scans: Sequence[SweepScan]) -> list[dict]:
 def _lasers(scans: Sequence[SweepScan], stereo: StereoCalibration, spec: CharucoSpec, names: Sequence[str], paper: str,
             in_use: ScannerCalibration | None, group: Callable) -> tuple[dict, dict, list[dict]]:
     size = scans[0].size
-    lit = [v for s in scans for v in s.good if v.light != "none" and v.slow]
+    lit = [v for s in scans if "lasers" not in s.without for v in s.good if v.light != "none" and v.slow]
     chosen: list[SweepView] = []
     for light in sorted({v.light for v in lit}):
         chosen += choose_views([v for v in lit if v.light == light], LASER_VIEWS, size, bins=LASER_DISTANCE_BINS,
                                flat_deg=LASER_FLAT_DEG)
     chosen.sort(key=lambda v: (v.rec, v.pos))
+    out = _lasers_from(scans, chosen, stereo, spec, names, paper, in_use, group)
+    # the choice spreads over places, distances and tilts and does not know which laser's line a look shows: one end of one laser
+    # may have been recorded and not be among them. Before it is asked for again, the other looks at that end are tried
+    lo, hi = LASER_COVER_MM
+    ends = {m["distance"] for m in out[2] if m["what"] == "laser"}
+    taken = {id(v) for v in chosen}
+    more: list[SweepView] = []
+    for end, there in (("near", lambda mm: mm < lo), ("far", lambda mm: mm >= hi)):
+        if end in ends or None in ends:  # None: no plane at all
+            more += _evenly([v for v in lit if id(v) not in taken and v.distance_mm is not None and there(v.distance_mm)], LASER_END_LOOKS)
+    if more:
+        again = _lasers_from(scans, chosen + more, stereo, spec, names, paper, in_use, group)
+        if len(again[2]) < len(out[2]) and len(again[1]["why"]) <= len(out[1]["why"]):
+            log.info("sweep: %d more looks showed a laser's end that the choice had left out", len(more))
+            return again
+    return out
+
+
+def _lasers_from(scans: Sequence[SweepScan], chosen: list[SweepView], stereo: StereoCalibration, spec: CharucoSpec, names: Sequence[str],
+                 paper: str, in_use: ScannerCalibration | None, group: Callable) -> tuple[dict, dict, list[dict]]:
     rep: dict = {"present": True, "ok": False, "why": [], "chosen": [[v.rec, v.index] for v in chosen]}
     calib = ScannerCalibration(stereo=stereo, lasers={}, imu=None)
     obs, rows, K, of = _observe(scans, chosen, calib, spec, names, paper)
@@ -1161,7 +1196,8 @@ def _imu(scans: Sequence[SweepScan], stereo: StereoCalibration, spec: CharucoSpe
     for k in range(GROUPS):
         rest = (k_of != k) & ~near
         try:
-            part, _ = calibrate_imu_camera(cam_t[rest], R_wc[rest], t, g)
+            # whether a part was still is told by all poses: without the ones in it a slow steady turn would pass for still
+            part, _ = calibrate_imu_camera(cam_t[rest], R_wc[rest], t, g, MAX_OFFSET_S, solved["bias_source"] == "static")
         except ValueError:
             continue
         c = flow._imu_check(joined, part, cam_t[k_of == k], R_wc[k_of == k])
