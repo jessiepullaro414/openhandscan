@@ -13483,6 +13483,30 @@ are asked. At the third most is still refused. What is missing is laser lines fr
 same recording, attempt 3 closes 38 % of one of the three (two loose strips, 13 and 11 cells) and nothing of the other two; one more hole is 41 % closed
 with today's test as well. So the scraps are not followed up; more laser points come first.
 
+## A look at the calibration board before a scan: how long it stays true (study, not built, 2026-12-24)
+
+In the owner's recordings of the calibration board the sideways angle between the two cameras differs by 0.06 to 0.10 deg between recordings minutes
+apart; 0.1 deg is about 1 % in size at 330 mm. Refitting only the turn between the cameras (3 numbers) to a recording brings the board's length there
+from +0.80, -0.87, -0.63 and -1.00 % to under 0.1 %. The idea: about 10 s of the board before each scan corrects that scan. Asked first: does a
+correction from one recording still help in later ones of the same evening? The rule was set before the numbers: at most 10 minutes apart, the median
+length error at most half of that without, and worse by more than 0.1 % in no more than 1 of 5 pairs.
+
+| pairs | n | median length error, without -> with | ratio | worse by > 0.1 % |
+|---|---|---|---|---|
+| **as set before** | 35 | 0.328 -> 0.201 % | **0.61, fails (0.50 asked)** | 7 |
+| look taken after the calibration was made (picked after seeing the numbers) | 25 | 0.363 -> 0.180 % | 0.49 | 4 |
+| over 10 minutes apart | 24 | 0.925 -> 0.740 % | 0.80 | 4 |
+
+It helps when the calibration is off and the angle then stays (0.77 -> 0.16 %, six pairs; 0.99 -> 0.04 %, one). It harms when the angle moves again
+(0.31 -> 0.62 % after 0.9 minutes) or when the calibration still held (worse in 3 of 6). A look before and one after are no better than the one before.
+So it is not built. Correcting only a turn clearly larger than its error bar was not tried.
+
+**What moves the angle is not known, but opening the camera does not:** in the overnight run with the scanner fixed ("The warm-up measured overnight"), 24
+openings 3 minutes apart changed the size read by at most 0.064 % from one to the next, on a smooth curve (0.007 % about it), and 60 minutes of streaming by 0.13 %
+in all. Inside one recording made in the hand the angle holds to about 0.02 deg, near and far, left and right, still and moving. Next: looks at the board with the
+scanner untouched, put down and picked up, and before and after scan-like use, together with the first real try of the calibration by recording.
+Every number here is the board's own length: it says nothing about a wrong focal length, and no scan has been measured with the correction.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
