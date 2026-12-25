@@ -1,6 +1,6 @@
 /** The wizard's left rail: every step with its state and summary; compact (dots only) on the capture screens. */
 import { Compass, Flag, PanelLeftClose, PanelLeftOpen, type LucideIcon } from "lucide-react";
-import type { CalibKind, SetupStep, StepState } from "../../api/types";
+import type { SetupStep, StepState } from "../../api/types";
 import { Tooltip } from "../../components/ui/Popover";
 import { fmtRelative } from "../../lib/format";
 import { href, paths, type SetupPage } from "../../lib/router";
@@ -61,6 +61,8 @@ export function StepRail({
       const focus: RailItem = { page: "focus", title: STEP_META.focus.title, state: "optional", summary: "When the lines look thick", when: null, icon: STEP_META.focus.icon };
       return id === "lasers" ? [focus, item] : [item];
     }),
+    // Calibrate in one recording: beside the seven (no number, never counted), not the recommended way yet
+    { page: "sweep", title: "In one recording", state: "optional", summary: "Cameras, lasers and motion sensor at once", when: null, icon: STEP_META.sweep.icon },
     { page: "done", title: "Done", state: allDone ? "done" : "neutral", summary: allDone ? "Ready to scan" : "Scan your first object", when: null },
   ];
 
@@ -101,7 +103,7 @@ export function StepRail({
       <ol className={cn("relative flex-1", compact ? "px-2 py-3" : "px-3 py-3")}>
         {items.map((it, i) => {
           const active = it.page === current;
-          const busy = !!sessionKind && it.page === (sessionKind as CalibKind);
+          const busy = !!sessionKind && it.page === sessionKind;
           const last = i === items.length - 1;
           const label = `${it.title}${it.state !== "neutral" ? `: ${STATE_LABEL[it.state]}` : ""}${it.summary ? `. ${it.summary}` : ""}${busy ? ". In progress" : ""}`;
           const dot = (

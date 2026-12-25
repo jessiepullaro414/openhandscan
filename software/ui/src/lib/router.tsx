@@ -4,8 +4,9 @@
 import { useEffect, useSyncExternalStore, type AnchorHTMLAttributes, type MouseEvent } from "react";
 
 /** The setup wizard's pages after the overview (`#/setup`): the seven steps, then "done"; and "focus", Focus the
- * lasers (FEATURE_PLAN X4m), a page before the Lasers step that is not one of the seven. */
-export const SETUP_PAGES = ["connect", "selftest", "print", "stereo", "focus", "lasers", "imu", "check", "done"] as const;
+ * lasers (FEATURE_PLAN X4m), a page before the Lasers step that is not one of the seven; and "sweep", all of the calibration in one
+ * recording, beside the seven too. */
+export const SETUP_PAGES = ["connect", "selftest", "print", "stereo", "focus", "lasers", "imu", "check", "sweep", "done"] as const;
 export type SetupPage = (typeof SETUP_PAGES)[number];
 const isSetupPage = (s: string | undefined): s is SetupPage => !!s && (SETUP_PAGES as readonly string[]).includes(s);
 

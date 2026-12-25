@@ -66,6 +66,8 @@ import {
 import { rng } from "./geom";
 import { HttpError, json, nowIso, uid, type MockHost } from "./host";
 import type { MockSetup } from "./setup";
+import { MockSweep } from "./sweep";
+import type { MockSweepCase } from "../backend";
 import { TWO_LASERS, laserFamilies, laserWords, type LaserFamily } from "../../lib/laserSet";
 import { CALIB_VERDICT, CHECK_ADVICE_LASERS_NOT_CHECKED, CHECK_HEADLINE_FAILED, CHECK_HEADLINE_LASERS_NOT_CHECKED, CHECK_STATE } from "../../lib/calibWords"; // U10 / U31: the server's words
 
@@ -247,10 +249,23 @@ export class MockCalib {
   private report: Record<string, unknown> | null = null;
   private lastStep = performance.now();
   private autoSolveSeq = 0;
+  /** Record and move (kind "sweep"). */
+  private sweep: MockSweep;
 
-  constructor(host: MockHost, setup: MockSetup) {
+  constructor(host: MockHost, setup: MockSetup, sweep: MockSweepCase = "good") {
     this.host = host;
     this.setup = setup;
+    this.sweep = new MockSweep(host, setup, sweep, {
+      session: () => this.session,
+      setSession: (p) => this.setSession(p),
+      end: () => this.endSession(),
+      idle: () => {
+        this.session = idleSession(this.setup.target(), this.names());
+        this.broadcast();
+      },
+      lasers: () => this.lasers(),
+      paper: () => this.paper(),
+    });
     setInterval(() => this.step(), 50);
   }
 
@@ -263,7 +278,7 @@ export class MockCalib {
   }
   private kind(): CalibKind {
     const k = this.session.kind;
-    return k && k !== "focus" ? k : "stereo"; // the mock has no laser focusing
+    return k && k !== "focus" && k !== "sweep" ? k : "stereo"; // the mock has no laser focusing; record and move: sweep.ts
   }
   /** The configured lasers (settings `lasers.lines`). */
   names(): string[] {
@@ -333,6 +348,16 @@ export class MockCalib {
     if (a !== "calibration") return undefined;
     const is = (m: string, n: number) => method === m && seg.length === n;
     if (is("GET", 1)) return json(200, this.session);
+    if (this.session.kind === "sweep" && this.active()) {
+      if (["capture", "views", "auto", "imu", "continue", "focus"].includes(b ?? "")) throw new HttpError(409, "This calibration records while you move: there are no views to capture.", "Press Record, or Stop when you have moved everywhere.");
+      if (b === "solve" && is("POST", 2)) return json(200, this.sweep.solve());
+      if (b === "save" && is("POST", 2)) return json(200, this.sweep.save(body.force === true));
+      if (b === "report.json" && is("GET", 2)) return json(200, this.sweep.report());
+    }
+    if (b === "sweep" && method === "POST" && seg.length === 3) {
+      if (this.session.kind !== "sweep" || !this.active()) throw new HttpError(409, "The record-and-move calibration is not running.", "Start it in Setup first.");
+      return json(200, c === "stop" ? this.sweep.stop() : this.sweep.record());
+    }
     if (b === "start" && is("POST", 2)) return json(200, this.start(body.kind));
     if (b === "capture" && is("POST", 2)) {
       const view = this.manualCapture();
@@ -365,7 +390,8 @@ export class MockCalib {
 
   // ---------------------------------------------------------------- session control
   private start(kindIn: unknown): CalibSession {
-    const kind = kindIn as CalibKind;
+    const sweep = kindIn === "sweep";
+    const kind = (sweep ? "stereo" : kindIn) as CalibKind; // record and move needs what the camera step needs
     if (!["stereo", "lasers", "imu", "check"].includes(kind))
       throw new HttpError(400, "The app does not know this calibration step.", "Pick Cameras, Lasers, Motion sensor (IMU) or the Calibration check in Setup.");
     const dev = this.host.device();
@@ -374,7 +400,7 @@ export class MockCalib {
       throw new HttpError(409, "Calibration needs the camera or the simulator, not a replay", "Connect the camera or the simulator in the Connect step.");
     if (this.host.scanning()) throw new HttpError(409, "A scan is running", "Stop the scan on the Scan page first: a scan and a calibration never run together.");
     if (this.active()) {
-      if (this.session.kind === kind) return this.session;
+      if (this.session.kind === kindIn) return this.session;
       throw new HttpError(409, `A ${this.session.kind} calibration is in progress`, "Finish it or cancel it first.");
     }
     const target = this.setup.target();
@@ -408,7 +434,7 @@ export class MockCalib {
       const prof = (this.host.settings.emitters as { profiles?: Record<string, number[]> } | undefined)?.profiles?.[kind] ?? [0, 0, 0];
       this.host.patchDevice({ pico: { ...dev.pico!, emitters: { vertical: prof[0], horizontal: prof[1], dots: prof[2] } } });
     }
-    if (dev.source === "sim") this.host.patchDevice({ sim_scene: `calib_${kind}` });
+    if (dev.source === "sim") this.host.patchDevice({ sim_scene: sweep ? "calib_sweep" : `calib_${kind}` });
     this.recs = [];
     this.nextIndex = 0;
     this.clock = 0;
@@ -437,6 +463,7 @@ export class MockCalib {
       saved: null,
       lasers: this.names(),
     };
+    if (sweep) this.session = { ...this.session, kind: "sweep", target_views: [0, 0], min_views: 0, ...this.sweep.start() };
     this.broadcast();
     return this.session;
   }
@@ -462,11 +489,13 @@ export class MockCalib {
 
   private cancel(): CalibSession {
     const had = this.active();
+    const sweep = this.session.kind === "sweep";
+    if (had && sweep) this.sweep.ended("Calibration cancelled.");
     this.endSession();
     this.session = idleSession(this.setup.target(), this.names());
     this.recs = [];
     this.broadcast();
-    if (had) this.host.log("info", "Calibration cancelled: the captured views are kept on disk");
+    if (had && !sweep) this.host.log("info", "Calibration cancelled: the captured views are kept on disk");
     return this.session;
   }
 
@@ -484,10 +513,12 @@ export class MockCalib {
       if (this.session.state === "saved") this.session = idleSession("device", this.names());
       return;
     }
+    const sweep = this.session.kind === "sweep";
+    if (sweep) this.sweep.ended("The calibration ended because the scanner was disconnected.");
     this.session = idleSession("device", this.names());
     this.recs = [];
     this.broadcast();
-    this.host.log("warn", "The device disconnected: the calibration session was cancelled. The captured views are kept on disk.");
+    if (!sweep) this.host.log("warn", "The device disconnected: the calibration session was cancelled. The captured views are kept on disk.");
   }
 
   private continueCapture(): CalibSession {
@@ -518,6 +549,7 @@ export class MockCalib {
     const s = this.session;
     if (s.state !== "result" || !s.result) throw new HttpError(409, "There's nothing to save yet", "Finish & calibrate first.");
     const r = s.result;
+    if (r.kind === "sweep") return this.sweep.save(force);
     if (r.kind === "check") throw new HttpError(409, "A check only reports: there's nothing to save", "Its verdict is kept in Setup.");
     if (!r.can_save) throw new HttpError(409, "This calibration failed: there's nothing to save", "Add views and calibrate again.");
     if (r.ok !== true && !force) throw new HttpError(409, "This calibration is below the quality bar", "Save it anyway (force), or add views and calibrate again.");
@@ -871,6 +903,7 @@ export class MockCalib {
     const dt = Math.min(0.2, (now - this.lastStep) / 1000);
     this.lastStep = now;
     if (!this.streaming()) return;
+    if (this.session.kind === "sweep") return this.sweep.step(dt);
     this.clock += dt;
     if (this.cooldown > 0) this.cooldown -= dt;
     const kind = this.kind();
@@ -1170,6 +1203,7 @@ export class MockCalib {
   jobCancelled(jid: string) {
     if (this.session.job_id !== jid) return;
     this.autoSolveSeq++;
+    if (this.session.kind === "sweep") return this.sweep.jobCancelled();
     this.setSession({ state: "capturing", job_id: null });
   }
 

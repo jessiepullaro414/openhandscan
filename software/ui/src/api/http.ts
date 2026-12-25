@@ -427,6 +427,10 @@ export const api = {
   calibFocusLaser: (name: string) => post<CalibSession>("/api/calibration/focus/laser", { name }),
   /** Laser focusing: this laser is done, the next one is lit; after the last one the step ends ("finished"). */
   calibFocusNext: () => post<CalibSession>("/api/calibration/focus/next"),
+  /** Record and move: start a recording, or another one that adds to those there. */
+  calibSweepRecord: () => post<CalibSession>("/api/calibration/sweep/record"),
+  /** Record and move: the recording is over; it is worked out, or was too short. */
+  calibSweepStop: () => post<CalibSession>("/api/calibration/sweep/stop"),
   calibThumbUrl: (index: number) => `/api/calibration/views/${enc(String(index))}/thumb.jpg`,
   calibReportUrl: () => "/api/calibration/report.json",
 

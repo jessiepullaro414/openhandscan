@@ -91,6 +91,32 @@ function StepCard({ step, index }: { step: SetupStep; index: number }) {
   );
 }
 
+/** Calibrate in one recording: beside the steps above, whose order and states it does not change. */
+function SweepCard() {
+  const meta = STEP_META.sweep;
+  const live = useCalib((s) => isSessionActive(s.session) && s.session?.kind === "sweep");
+  return (
+    <a
+      href={`#${paths.setup("sweep")}`}
+      className="group mb-8 flex items-start gap-3.5 rounded-xl border border-dashed border-line-strong bg-surface p-4 shadow-sm transition-[border-color,box-shadow,transform] duration-150 hover:-translate-y-px hover:shadow-md"
+    >
+      <StepDot state="optional" icon={meta.icon} size={30} busy={live} />
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-semibold text-fg">{meta.title}</span>
+          <Badge tone={live ? "accent" : "neutral"}>{live ? "In progress" : "New"}</Badge>
+        </span>
+        <span className="mt-1 block text-sm text-muted">
+          Cameras, lasers and motion sensor from one recording of about 2 minutes. The steps above stay as they are: use whichever you like.
+        </span>
+      </span>
+      <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 text-xs font-medium text-accent opacity-80 transition-opacity group-hover:opacity-100">
+        {live ? "Continue" : "Open"} <ArrowRight size={13} aria-hidden />
+      </span>
+    </a>
+  );
+}
+
 const CLI: { text: string; cmd: string }[] = [
   { text: "Find the cameras and the control board", cmd: "ohs devices" },
   { text: "Check the hardware", cmd: "ohs selftest" },
@@ -215,13 +241,15 @@ export function Overview() {
       </div>
 
       <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-subtle">The steps</h2>
-      <ol className="mb-8 grid gap-3 lg:grid-cols-2">
+      <ol className="mb-3 grid gap-3 lg:grid-cols-2">
         {STEP_ORDER.map((id, i) => {
           const st = setup.steps.find((s) => s.id === id) ?? { id, state: "todo" as const, summary: "", when: null };
           // H4: what the status strip already says (a failed check, the launch check's drift) is not said again here
           return <StepCard key={id} step={overviewStep(st, health)} index={i} />;
         })}
       </ol>
+
+      <SweepCard />
 
       <div className="grid gap-5 pb-12 lg:grid-cols-[1.2fr_1fr]">
         <Section title="Calibration file" icon={FileCog} description={setup.target === "sim" ? "The simulator's own" : "Used by the scanner"}>

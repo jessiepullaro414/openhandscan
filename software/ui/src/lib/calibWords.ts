@@ -5,7 +5,7 @@
  *
  * Plain TypeScript (no React, no icons) so `npm test` can check it.
  */
-import type { CalibAdviceAction, CalibGrade, CalibKind } from "../api/types";
+import type { CalibAdviceAction, CalibGrade, CalibKind, CalibResult } from "../api/types";
 
 export const CALIB_VERDICT = {
   /** Stereo, graded excellent. */
@@ -48,7 +48,7 @@ export const CHECK_HEADLINE_FAILED = "The calibration needs attention";
  * The badge above a result's headline, or null when the headline already says it (U41:
  * "Excellent" over "Excellent stereo calibration" said it twice).
  */
-export function resultBadge(grade: CalibGrade, kind: CalibKind, ok: boolean | null, headline: string): string | null {
+export function resultBadge(grade: CalibGrade, kind: CalibResult["kind"], ok: boolean | null, headline: string): string | null {
   // a check's ok is true (passed), false (drifted) or null (the cameras passed, the lasers were not checked); a check
   // that passed as "usable" found a height mismatch Make mesh corrects (the server's `rows_mended_px`): its grade
   const word =

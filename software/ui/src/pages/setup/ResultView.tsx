@@ -24,7 +24,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useState } from "react";
-import type { CalibAdvice, CalibAdviceAction, CalibGrade, CalibKind, CalibMetric, CalibPlaneRow } from "../../api/types";
+import type { CalibAdvice, CalibAdviceAction, CalibGrade, CalibKind, CalibMetric, CalibPlaneRow, CalibResult } from "../../api/types";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { ConfirmDialog } from "../../components/ui/Dialog";
@@ -87,7 +87,7 @@ export function AdviceList({ advice, kind, compact }: { advice: CalibAdvice[]; k
   );
 }
 
-function MetricRow({ m }: { m: CalibMetric }) {
+export function MetricRow({ m }: { m: CalibMetric }) {
   return (
     <li className="flex items-start gap-3 py-2.5 first:pt-0 last:pb-0">
       <OkMark ok={m.ok} className="mt-0.5" />
@@ -134,6 +134,75 @@ function PlanesList({ planes }: { planes: CalibPlaneRow[] }) {
   );
 }
 
+/** The verdict: how good it is, in the engine's words. */
+export function VerdictCard({ result: r, badge, saved }: { result: CalibResult; badge: string | null; saved: boolean }) {
+  const tone = GRADE_TONE[r.grade];
+  const Icon = GRADE_ICON[r.grade];
+  return (
+    <div
+      className={cn(
+        "mb-5 flex flex-wrap items-start gap-5 rounded-2xl border p-6 shadow-sm",
+        tone === "ok" ? "border-ok/35 bg-ok-soft/60" : tone === "warn" ? "border-warn/35 bg-warn-soft/60" : tone === "danger" ? "border-danger/35 bg-danger-soft/60" : "border-line bg-surface",
+      )}
+      role="status"
+    >
+      <span
+        className={cn(
+          "grid h-16 w-16 shrink-0 place-items-center rounded-2xl",
+          tone === "ok" ? "bg-ok text-white" : tone === "warn" ? "bg-warn text-black" : "bg-danger text-white",
+        )}
+      >
+        <Icon size={30} aria-hidden />
+      </span>
+      <div className="min-w-[260px] flex-1">
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          {badge ? <Badge tone={tone}>{badge}</Badge> : null}
+          {saved ? (
+            <Badge tone="ok" icon={FileCheck}>
+              Saved
+            </Badge>
+          ) : null}
+        </div>
+        <h2 className="font-display text-2xl font-semibold tracking-[-0.01em] text-fg">{sentence(r.headline)}</h2>
+        <p className="mt-1 max-w-3xl text-base text-muted">{sentence(r.verdict)}</p>
+      </div>
+    </div>
+  );
+}
+
+/** What Save did beside writing the new part, each with the button to the step it asks for. */
+export function SavedNotes({ notes }: { notes: string[] }) {
+  if (!notes.length) return null;
+  return (
+    <ul className="mt-4 space-y-2">
+      {notes.map((n, i) => {
+        // a note that needs nothing done (a part carried over, the previous file kept) is information
+        const needs = noteNeeds(n);
+        return (
+          <li key={i}>
+            <Callout
+              tone={needs.tone === "warn" ? "warn" : "neutral"}
+              icon={needs.tone === "warn" ? TriangleExclamationPoint : Info}
+              title={sentence(n)}
+              actions={
+                needs.page === "lasers" ? (
+                  <Button size="sm" onClick={() => navigate(paths.setup("lasers"))}>
+                    Go to Lasers
+                  </Button>
+                ) : needs.page === "imu" ? (
+                  <Button size="sm" onClick={() => navigate(paths.setup("imu"))}>
+                    Go to Motion sensor (IMU)
+                  </Button>
+                ) : undefined
+              }
+            />
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 export function ResultView({ kind }: { kind: CalibKind }) {
   const session = useCalib((s) => s.session)!;
   const action = useCalib((s) => s.action);
@@ -149,8 +218,6 @@ export function ResultView({ kind }: { kind: CalibKind }) {
   const next = nextPage(kind);
   const isCheck = kind === "check";
   const grade: CalibGrade = r?.grade ?? "good";
-  const tone = GRADE_TONE[grade];
-  const Icon = GRADE_ICON[grade];
   const hasViews = kind !== "imu" && session.views.length > 0;
   // U41 / U48: the badge and "Nothing to do" are not said twice
   const badge = r ? resultBadge(grade, kind, r.ok, sentence(r.headline)) : null;
@@ -166,36 +233,7 @@ export function ResultView({ kind }: { kind: CalibKind }) {
     <StepPage wide>
       <StepHeader page={kind} title={KIND_META[kind].title} />
 
-      {r ? (
-        <div
-          className={cn(
-            "mb-5 flex flex-wrap items-start gap-5 rounded-2xl border p-6 shadow-sm",
-            tone === "ok" ? "border-ok/35 bg-ok-soft/60" : tone === "warn" ? "border-warn/35 bg-warn-soft/60" : tone === "danger" ? "border-danger/35 bg-danger-soft/60" : "border-line bg-surface",
-          )}
-          role="status"
-        >
-          <span
-            className={cn(
-              "grid h-16 w-16 shrink-0 place-items-center rounded-2xl",
-              tone === "ok" ? "bg-ok text-white" : tone === "warn" ? "bg-warn text-black" : "bg-danger text-white",
-            )}
-          >
-            <Icon size={30} aria-hidden />
-          </span>
-          <div className="min-w-[260px] flex-1">
-            <div className="mb-1 flex flex-wrap items-center gap-2">
-              {badge ? <Badge tone={tone}>{badge}</Badge> : null}
-              {saved ? (
-                <Badge tone="ok" icon={FileCheck}>
-                  Saved
-                </Badge>
-              ) : null}
-            </div>
-            <h2 className="font-display text-2xl font-semibold tracking-[-0.01em] text-fg">{sentence(r.headline)}</h2>
-            <p className="mt-1 max-w-3xl text-base text-muted">{sentence(r.verdict)}</p>
-          </div>
-        </div>
-      ) : null}
+      {r ? <VerdictCard result={r} badge={badge} saved={!!saved} /> : null}
 
       {saved ? (
         <div className="mb-5 rounded-xl border border-line bg-surface p-5 shadow-sm">
@@ -224,34 +262,7 @@ export function ResultView({ kind }: { kind: CalibKind }) {
               ) : null}
             </div>
           </div>
-          {saved.notes.length ? (
-            <ul className="mt-4 space-y-2">
-              {saved.notes.map((n, i) => {
-                // a note that needs nothing done (a part carried over, the previous file kept) is information
-                const needs = noteNeeds(n);
-                return (
-                  <li key={i}>
-                    <Callout
-                      tone={needs.tone === "warn" ? "warn" : "neutral"}
-                      icon={needs.tone === "warn" ? TriangleExclamationPoint : Info}
-                      title={sentence(n)}
-                      actions={
-                        needs.page === "lasers" ? (
-                          <Button size="sm" onClick={() => navigate(paths.setup("lasers"))}>
-                            Go to Lasers
-                          </Button>
-                        ) : needs.page === "imu" ? (
-                          <Button size="sm" onClick={() => navigate(paths.setup("imu"))}>
-                            Go to Motion sensor (IMU)
-                          </Button>
-                        ) : undefined
-                      }
-                    />
-                  </li>
-                );
-              })}
-            </ul>
-          ) : null}
+          <SavedNotes notes={saved.notes} />
         </div>
       ) : null}
 

@@ -37,7 +37,7 @@
  *   the centres together, the deviation to points spread over the reference, the answer for a tolerance.
  *
  * Options in the URL: `empty=1` (no projects), `fast=1` (short jobs), `drift=1` (the launch check
- * after a connect finds drift), `nopico=1` (the camera connects without the Pico), `nolines=1` (the check measures no laser point: "Cameras fine, lasers not checked"), `health=check|recalibrate|cpu|old|failed`
+ * after a connect finds drift), `nopico=1` (the camera connects without the Pico), `nolines=1` (the check measures no laser point: "Cameras fine, lasers not checked"), `sweep=good|laser|imu|short|safety|lost|notoff` (how the record-and-move calibration goes, sweep.ts), `health=check|recalibrate|cpu|old|failed`
  * (the calibration's status, H4: health.ts; the seeded scans carry their own status too).
  */
 import type { MockOptions } from "../backend";
@@ -326,7 +326,7 @@ class MockBackend {
     };
     if (opts.lasers === 4) host.settings.lasers = { lines: ["vertical", "horizontal", "vertical_2", "horizontal_2"], own_channels: true, brightness: {} };
     this.setup = new MockSetup(host, { noPico: opts.nopico });
-    this.calib = new MockCalib(host, this.setup);
+    this.calib = new MockCalib(host, this.setup, opts.sweep);
     this.setup.calibrating = () => this.calib.active();
     this.studio = new MockProcess(host, (pid, sid) => {
       const project = this.projects.get(pid);

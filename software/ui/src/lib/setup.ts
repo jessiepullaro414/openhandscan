@@ -10,6 +10,7 @@ import {
   Orbit,
   Printer,
   Usb,
+  Video,
   Zap,
   type LucideIcon,
 } from "lucide-react";
@@ -18,6 +19,7 @@ import type {
   BoardInfo,
   CalibGrade,
   CalibKind,
+  CalibSessionKind,
   CheckStatus,
   SelfTestCheck,
   SetupState,
@@ -96,6 +98,13 @@ export const STEP_META: Record<SetupPage, StepMeta> = {
     time: "2\u202fmin",
     minutes: 2,
   },
+  sweep: {
+    title: "Calibrate in one recording",
+    why: "Press Record, move the scanner slowly over the board, and the app works out the cameras, lasers and motion sensor.",
+    icon: Video,
+    time: "2\u202fmin",
+    minutes: 0, // beside the seven steps: never counted in "about N minutes"
+  },
   done: {
     title: "Done",
     why: "Everything the scanner needs is in place.",
@@ -107,6 +116,9 @@ export const STEP_META: Record<SetupPage, StepMeta> = {
 
 /** "Stereo calibration" → "stereo calibration", but "IMU calibration" stays as it is. */
 export const lcFirst = (s: string) => (/^[A-Z][a-z]/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s);
+
+/** An open session's name within a sentence ("The lasers calibration is in progress"). */
+export const sessionName = (kind: CalibSessionKind): string => (kind === "sweep" ? "record-and-move" : lcFirst(STEP_META[kind].title));
 
 export const CAPTURE_PAGES: SetupPage[] = ["stereo", "lasers", "imu", "check"];
 export const isCapturePage = (p: SetupPage | null | undefined): p is CalibKind =>

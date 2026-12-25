@@ -40,6 +40,18 @@ check(!closesOnLeave(session("result", "check", false), home, scan), "not opened
 check(!closesOnLeave(session("capturing", "check", null), onCheck, scan), "views being captured are not closed");
 check(closesOnLeave(session("result", "stereo", false), { name: "setup", step: "stereo" }, home), "a failed solve is closed too");
 
+// record and move: named as what it is, and the way back to its page
+const sweepRec = calibOpen(session("recording", "sweep", null));
+check(sweepRec?.reason === "A calibration recording is open in Setup." && sweepRec.sidebar === "Setup: a calibration recording is open", "record and move: open");
+check(sweepRec?.action === "review" && sweepRec.label === "Open it" && sweepRec.step === "sweep", "and leads back");
+const sweepSolve = calibOpen(session("solving", "sweep", null));
+check(sweepSolve?.reason === "Your calibration recording is being worked out in Setup." && sweepSolve.sidebar === "Setup: your calibration recording is being worked out", "record and move: worked out");
+check(sweepSolve?.label === "Open it" && sweepSolve.step === "sweep", "worked out: leads back");
+const sweepRes = calibOpen(session("result", "sweep", true));
+check(sweepRes?.reason === "The result of your calibration recording is still open in Setup." && sweepRes.sidebar === "Setup: the result of your calibration recording is still open" && sweepRes.label === "Review it" && sweepRes.step === "sweep", "record and move: its result");
+check(!closesOnLeave(session("result", "sweep", true), { name: "setup", step: "sweep" }, home), "its result stays, to come back to");
+check(!closesOnLeave(session("solving", "sweep", null), { name: "setup", step: "sweep" }, home), "working it out goes on");
+
 // UX_PLAN R9: the Scan page tests an open session before "no calibration". With the simulator an open session makes
 // `calibration.loaded` false; U1's sentence and its button must still show
 const ready = { deviceKnown: true, connected: true, calibrated: true, open: null, projectChosen: true, passReason: null };

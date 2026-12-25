@@ -14,7 +14,7 @@ import { Callout } from "../../components/ui/Layout";
 import { sentence } from "../../api/http";
 import { fmtRelative } from "../../lib/format";
 import { navigate, paths } from "../../lib/router";
-import { KIND_META, lcFirst, STEP_META } from "../../lib/setup";
+import { KIND_META, lcFirst, sessionName, STEP_META } from "../../lib/setup";
 import { playCaptureClick, unlockAudio } from "../../lib/sound";
 import { useHotkeys } from "../../lib/util";
 import { SHEETS } from "../../lib/shortcuts";
@@ -138,7 +138,8 @@ function OtherSession({ other, kind }: { other: CalibSession; kind: CalibKind })
   const result = other.state === "result";
   // A result that can't be saved (a check) is just closed: nothing is lost.
   const closable = result && !!other.result && !other.result.can_save;
-  const name = lcFirst(STEP_META[ok].title);
+  const name = sessionName(ok);
+  const sweep = ok === "sweep"; // record and move: a recording, no views
   const title = focusing
     ? "Laser focusing is running"
     : closable
@@ -159,7 +160,7 @@ function OtherSession({ other, kind }: { other: CalibSession; kind: CalibKind })
       actions={
         <>
           <Button size="sm" variant={closable ? "secondary" : "primary"} onClick={() => navigate(paths.setup(ok))}>
-            {result ? "Review it" : focusing ? "Open it" : `Continue ${STEP_META[ok].title}`}
+            {result ? "Review it" : focusing || sweep ? "Open it" : `Continue ${STEP_META[ok].title}`}
           </Button>
           <Button
             size="sm"
@@ -178,16 +179,18 @@ function OtherSession({ other, kind }: { other: CalibSession; kind: CalibKind })
         ? "One calibration runs at a time. Closing it loses nothing: its verdict is kept in Setup."
         : result
           ? "Save it or discard it first: one calibration runs at a time."
+          : sweep
+          ? "One calibration runs at a time."
           : `${other.views.length} view${other.views.length === 1 ? "" : "s"} so far. One calibration runs at a time.`}
       <ConfirmDialog
         open={confirm}
         onClose={() => setConfirm(false)}
-        title={result ? "Discard the unsaved result?" : `Stop the ${lcFirst(STEP_META[ok].title)} calibration?`}
+        title={result ? "Discard the unsaved result?" : `Stop the ${name} calibration?`}
         confirmLabel={`Discard and start ${STEP_META[kind].title}`}
         tone="danger"
         onConfirm={switchOver}
       >
-        The captured views stay on disk, but this session ends{result ? " and the result is not saved" : ""}. Your saved calibration doesn't change.
+        {sweep ? "The recording stays" : "The captured views stay"} on disk, but this session ends{result ? " and the result is not saved" : ""}. Your saved calibration doesn't change.
       </ConfirmDialog>
     </Callout>
   );

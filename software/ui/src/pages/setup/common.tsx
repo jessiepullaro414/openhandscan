@@ -149,7 +149,7 @@ export function StepHeader({ page, aside, title, why }: { page: SetupPage; aside
 
 /** Back / Skip / Next. Next is the primary action once the step is done (or optional). */
 export function StepFooter({ page, extra, nextLabel }: { page: SetupPage; extra?: ReactNode; nextLabel?: string }) {
-  const step = useSetup((s) => (page === "done" || page === "focus" ? null : stepOf(s.setup, page)));
+  const step = useSetup((s) => (page === "done" || page === "focus" || page === "sweep" ? null : stepOf(s.setup, page)));
   const next = nextPage(page);
   const prev = prevPage(page);
   const done = !step || step.state === "done" || step.state === "optional";

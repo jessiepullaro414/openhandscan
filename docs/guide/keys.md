@@ -11,6 +11,7 @@ On this page:
 - [Edit mesh](#edit-mesh)
 - [Calibration views](#calibration-views)
 - [Motion sensor calibration](#motion-sensor-calibration)
+- [Calibrate in one recording](#calibrate-in-one-recording)
 - [The mouse in the 3D views](#the-mouse-in-the-3d-views)
 - [Keys in fields, lists and dialogs](#keys-in-fields-lists-and-dialogs)
 - [The scanner's trigger](#the-scanners-trigger)
@@ -147,6 +148,14 @@ Where: Setup, step **Motion sensor (IMU)**, while recording. See [setup.md](setu
 
 The trigger: a short press starts or stops the recording; after recording, a long press works out the calibration.
 
+## Calibrate in one recording
+
+Where: Setup, **In one recording**. See [setup.md](setup.md#calibrate-in-one-recording-new).
+
+| Key | What it does |
+|---|---|
+| Space | Start recording, then stop |
+
 ## The mouse in the 3D views
 
 These views work the same way: the Scan page's live view, the viewer, the Align page and the Edit mesh page.
@@ -187,6 +196,7 @@ Clicking on the mesh with a viewer tool picks a point: see [measuring.md](measur
 | Scan page, scanning | Pauses or resumes | Stops the scan |
 | Setup, Cameras, Lasers or Calibration check | Takes a view | Finishes and works out the calibration, once there are enough views |
 | Setup, Motion sensor (IMU) | Starts or stops the recording | Works out the calibration, after recording |
+| Setup, Calibrate in one recording | Starts or stops the recording | The same |
 | Setup, Self-test | Press and release when the test asks you | |
 
 The trigger never starts a second pass: it starts an ordinary scan, and the pass keeps waiting (see [scanning.md](scanning.md#a-second-pass)).

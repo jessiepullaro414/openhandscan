@@ -11,6 +11,7 @@ import { create } from "zustand";
 import { ApiError, api, sentence } from "../api/http";
 import type { CalibLive, CalibSession, CalibSessionKind, CalibView, PreviewHeader, SaveReply } from "../api/types";
 import { stopFocusing } from "../lib/focusStop";
+import { endSweep, leaveSweep } from "../lib/sweep";
 import { isActive, useJobs } from "./jobs";
 import type { PreviewFrame } from "./live";
 import { useSetup } from "./setup";
@@ -30,7 +31,8 @@ export type CalibAction =
   | "cancel"
   | "remove_bad"
   | "focus_laser"
-  | "focus_next";
+  | "focus_next"
+  | "sweep_record";
 
 /** A session that is under way (views, a recording, an unsaved result, or laser focusing running). Laser focusing
  * that has ended ("finished", "stopped") is only kept for its summary: it blocks nothing. */
@@ -82,6 +84,14 @@ type CalibStore = {
   focusStop: () => Promise<boolean>;
   /** True while a focusing stop is being sent. */
   focusStopping: boolean;
+  /** Record and move: start a recording (from `armed` or `result`). */
+  sweepRecord: () => Promise<boolean>;
+  /** Record and move: the recording is over. Sent whatever else is in flight, tried again when it fails. */
+  sweepStop: () => Promise<boolean>;
+  /** Record and move: its page goes away: end what must not go on without it (lib/sweep `leaveSweep`). */
+  sweepLeave: (stillGone: () => boolean) => Promise<void>;
+  /** True while a recording's stop is being sent. */
+  sweepStopping: boolean;
 };
 
 const asApiError = (e: unknown, path: string) =>
@@ -99,10 +109,17 @@ function retire(camera: CalibCamera, url: string) {
   }
 }
 
+const LASERS_UNREACHED = {
+  detail: "The app could not reach the engine to switch the lasers off.",
+  hint: "Unplug the scanner's USB cable to be sure the lasers are off.",
+};
+
 /** Set while this window cancels, so the "session ended" notice is only for outside causes. */
 let cancelling = false;
 /** Counts focusing stops: a laser pick, Next or start reply from before the latest stop is not applied. */
 let focusStops = 0;
+/** The same for the ends of a record-and-move recording. */
+let sweepEnds = 0;
 
 export const useCalib = create<CalibStore>((set, get) => {
   const run = async <T>(action: CalibAction, fn: () => Promise<T>, failTitle: string | null): Promise<T | null> => {
@@ -130,6 +147,7 @@ export const useCalib = create<CalibStore>((set, get) => {
     startError: null,
     refusal: null,
     focusStopping: false,
+    sweepStopping: false,
     captureSeq: 0,
     lastCapture: null,
 
@@ -156,8 +174,8 @@ export const useCalib = create<CalibStore>((set, get) => {
           set({ live: null, refusal: null });
         }
       }
-      // (laser focusing: the engine's own notice says how it ended and whether the lasers are off)
-      if (prev && isSessionActive(prev) && prev.kind !== "focus" && s.state === "idle" && !cancelling) {
+      // (laser focusing, record and move: the engine's own notice says how it ended and whether the lasers are off)
+      if (prev && isSessionActive(prev) && prev.kind !== "focus" && prev.kind !== "sweep" && s.state === "idle" && !cancelling) {
         toast.info(
           "The calibration session was closed",
           "The device disconnected, or the session was cancelled from another window. The captured views are kept on disk.",
@@ -339,15 +357,50 @@ export const useCalib = create<CalibStore>((set, get) => {
         const s = await stopFocusing({ send: api.calibCancel });
         if (s) get().applySession(s);
         else
-          toast.error("Couldn't stop laser focusing", {
-            detail: "The app could not reach the engine to switch the lasers off.",
-            hint: "Unplug the scanner's USB cable to be sure the lasers are off.",
-          });
+          toast.error("Couldn't stop laser focusing", LASERS_UNREACHED);
         return !!s;
       } finally {
         cancelling = false;
         set({ focusStopping: false });
       }
+    },
+
+    sweepRecord: async () => {
+      if (get().action) return false;
+      const ends = sweepEnds;
+      set({ action: "sweep_record" });
+      try {
+        const s = await api.calibSweepRecord();
+        if (ends === sweepEnds) get().applySession(s); // still pending here: App.tsx tells it from the trigger's
+        set({ action: null });
+        return true;
+      } catch (e) {
+        set({ action: null });
+        if (ends === sweepEnds) toast.error("Couldn't start the recording", e); // else the page was left meanwhile
+        return false;
+      }
+    },
+
+    sweepStop: async () => {
+      sweepEnds++;
+      set({ sweepStopping: true });
+      try {
+        const s = await endSweep({ how: "stop", stop: api.calibSweepStop, cancel: api.calibCancel, fetch: api.calibration });
+        if (s) get().applySession(s);
+        else toast.error("Couldn't stop the recording", LASERS_UNREACHED);
+        return !!s;
+      } finally {
+        set({ sweepStopping: false });
+      }
+    },
+
+    sweepLeave: async (stillGone) => {
+      const how = leaveSweep(get().session);
+      if (!how) return;
+      sweepEnds++;
+      const s = await endSweep({ how, leaving: stillGone, stop: api.calibSweepStop, cancel: api.calibCancel, fetch: api.calibration });
+      if (s) get().applySession(s);
+      else toast.error("Couldn't end the calibration", LASERS_UNREACHED);
     },
   };
 });
@@ -359,6 +412,7 @@ useJobs.subscribe((s, prev) => {
   const job = s.jobs[jid];
   if (!job || job === prev.jobs[jid] || isActive(job)) return;
   void useCalib.getState().fetch();
-  if (job.state === "failed" && !useCalib.getState().session?.result)
+  // (record and move says it on its page: the session's `say`)
+  if (job.state === "failed" && useCalib.getState().session?.kind !== "sweep" && !useCalib.getState().session?.result)
     toast.error("The calibration didn't finish", { detail: job.error || job.message || "The job failed.", hint: "Your views are kept: try again." });
 });

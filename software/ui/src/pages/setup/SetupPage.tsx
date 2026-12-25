@@ -20,6 +20,7 @@ import { Overview } from "./Overview";
 import { PrintStep } from "./PrintStep";
 import { SelfTestStep } from "./SelfTestStep";
 import { StepRail } from "./StepRail";
+import { SweepStep } from "./SweepStep";
 
 function Unavailable() {
   const err = useSetup((s) => s.error);
@@ -83,6 +84,8 @@ function StepView({ step }: { step: SetupPageId | null }) {
       return <CaptureStep kind={step} />;
     case "focus":
       return <FocusStep />;
+    case "sweep":
+      return <SweepStep />;
     case "done":
       return <DoneStep />;
     default:
@@ -93,7 +96,7 @@ function StepView({ step }: { step: SetupPageId | null }) {
 export default function SetupPage({ step }: { step: SetupPageId | null }) {
   const setup = useSetup((s) => s.setup);
   const error = useSetup((s) => s.error);
-  const capture = isCapturePage(step) || step === "focus";
+  const capture = isCapturePage(step) || step === "focus" || step === "sweep";
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {

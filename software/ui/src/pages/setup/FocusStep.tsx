@@ -95,7 +95,7 @@ function Intro({ other }: { other: CalibSession | null }) {
   if (scanning) blockers.push({ title: "A scan is running", text: "Stop the scan first: a scan and focusing never run together.", to: paths.scan(), label: "Open the Scan page" });
   if (other && other.kind && other.kind !== "focus")
     blockers.push({
-      title: `The ${STEP_META[other.kind].title} step is still open`,
+      title: other.kind === "sweep" ? "The record-and-move calibration is still open" : `The ${STEP_META[other.kind].title} step is still open`,
       text: "One calibration runs at a time: finish it or cancel it first.",
       to: paths.setup(other.kind),
       label: "Open it",

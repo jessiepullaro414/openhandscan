@@ -11,11 +11,12 @@ import type { SetupPage } from "./router";
 export type NoteNeeds = { tone: "info" | "warn"; page: Extract<SetupPage, "lasers" | "imu"> | null };
 
 /** The note asks for something to be done: a step again, or a part that could not be kept or calibrated. */
-const ASKS = [/\b(calibrate|redo)\b[^.]*\bagain\b/i, /may be off/i, /could not be carried over/i, /still missing/i, /could not be calibrated/i];
+const ASKS = [/\b(calibrate|redo)\b[^.]*\bagain\b/i, /may be off/i, /could not be carried over/i, /still missing/i, /could not be calibrated/i, /\bnot calibrated\b/i, /\bis only (usable|poor)\b/i];
 
 /** Whether a note needs something done, and which page its button opens (null: no button). */
 export function noteNeeds(note: string): NoteNeeds {
   if (!ASKS.some((re) => re.test(note))) return { tone: "info", page: null };
+  if (/\bis only (usable|poor)\b/i.test(note)) return { tone: "warn", page: null }; // record and move, saved anyway: known, nothing asked
   // the step the note asks for again, else the part it names (as before)
   const page = /calibrate the motion sensor again|\(step 6\)/i.test(note) && !/\(steps? 5\b/i.test(note)
     ? "imu"

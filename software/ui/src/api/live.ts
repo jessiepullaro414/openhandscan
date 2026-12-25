@@ -19,6 +19,7 @@ import { useSession } from "../store/session";
 import { useSetup } from "../store/setup";
 import { useToasts } from "../store/toasts";
 import { engineNoticeToast } from "../lib/notices";
+import { meshShown, previewsShown } from "../lib/previewPages";
 
 let socket: LiveSocket | null = null;
 
@@ -113,18 +114,13 @@ function resync(): void {
 
 /**
  * Camera previews are streamed only where they are shown: the Scan page and the wizard's
- * capture steps (stereo, lasers, IMU, check). The live mesh is for the Scan page only.
+ * capture steps (stereo, lasers, IMU, check, focus, record and move; lib/previewPages). The live mesh is for the Scan page only.
  * Elsewhere the engine is asked not to stream them, so it skips the idle previews and mesh
  * snapshots, and leaves the CPU to processing and the viewer. Coming back to the Scan page,
  * `mesh: true` makes the server send the current live model again.
  */
-function meshWanted(): boolean {
-  return /^#\/scan(\?|$)/.test(location.hash);
-}
-
-function previewsWanted(): boolean {
-  return meshWanted() || /^#\/setup\/(stereo|lasers|imu|check)(\?|\/?$)/.test(location.hash);
-}
+const meshWanted = (): boolean => meshShown(location.hash);
+const previewsWanted = (): boolean => previewsShown(location.hash);
 
 function updateInterest(): void {
   socket?.setSubscription({ preview: previewsWanted(), mesh: meshWanted() });

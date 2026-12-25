@@ -61,6 +61,17 @@ const OTHER: [string, "lasers" | "imu" | null][] = [
   ["The laser calibration was carried over to the new camera calibration: the recording of that step is no longer kept, so the laser lines were moved over with the change of the left camera's calibration, which shifts the laser points by up to 0.02 mm at 300 mm.", null],
   ["The motion sensor calibration was carried over to the new camera calibration: it was turned with the new camera calibration, which is exact as long as the motion sensor has not moved on the scanner.", null],
 ];
+// record and move (ohs/server/calib_sweep_result.py `_note`)
+OTHER.push(
+  ["The second vertical laser could not be calibrated from these recordings, so it is missing now.", "lasers"],
+  ["The motion sensor is not calibrated yet.", "imu"],
+  ["The lasers are not calibrated: the old calibration could not be carried over to the new cameras.", "lasers"],
+  ["The new calibration of the lasers is poor, so the older one was kept.", null],
+);
+for (const text of ["The older calibration of the motion sensor was replaced by the new one, which is only usable.", "The new calibration of the cameras is only poor."]) {
+  const n = noteNeeds(text);
+  check(n.tone === "warn" && n.page === null, `saved below the bar: a warning, no button: ${text} (${n.tone}, ${n.page})`);
+}
 for (const [text, page] of OTHER) {
   const n = noteNeeds(text);
   check(n.tone === (page ? "warn" : "info") && n.page === page, `other note: ${text} (${n.tone}, ${n.page})`);

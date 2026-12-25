@@ -33,11 +33,22 @@ export function calibOpen(s: CalibSession | null | undefined): CalibOpen | null 
       label: "Open it",
       step,
     };
+  if (step === "sweep" && s.state !== "result") {
+    // record and move: armed or recording (in another window; leaving its page ends it), or being worked out
+    const solving = s.state === "solving";
+    return {
+      reason: solving ? "Your calibration recording is being worked out in Setup." : "A calibration recording is open in Setup.",
+      sidebar: solving ? "Setup: your calibration recording is being worked out" : "Setup: a calibration recording is open",
+      action: "review",
+      label: "Open it",
+      step,
+    };
+  }
   if (s.state === "result") {
     const closeable = !s.result || !s.result.can_save;
     return {
-      reason: "A calibration result is still open in Setup.",
-      sidebar: "Setup: a calibration result is still open",
+      reason: step === "sweep" ? "The result of your calibration recording is still open in Setup." : "A calibration result is still open in Setup.",
+      sidebar: step === "sweep" ? "Setup: the result of your calibration recording is still open" : "Setup: a calibration result is still open",
       action: closeable ? "close" : "review",
       label: closeable ? "Close it" : "Review it",
       step,

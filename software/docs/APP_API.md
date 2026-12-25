@@ -176,7 +176,7 @@ The target is `"sim"` while the simulator is connected, and `"device"` otherwise
 ```ts
 type CalibKind = "stereo" | "lasers" | "imu" | "check" | "focus" | "sweep";
 type CalibTarget = "device" | "sim";
-type SimScene = "demo" | "calib_stereo" | "calib_lasers" | "calib_imu" | "calib_check";
+type SimScene = "demo" | "calib_stereo" | "calib_lasers" | "calib_imu" | "calib_check" | "calib_sweep";
 
 // DeviceState gains (M2):
 //   launch_check: LaunchCheck | null   the silent drift check run after each connect
@@ -3344,7 +3344,7 @@ type LightSummary = {
 - `config.toml`: `[live] depth_ahead` (default false; FEATURE_PLAN X4q-5, 2026-12-15): the live loop begins the next frame's depth while the current frame is tracked and fused, and collects it in that frame's own turn. More frames a second, and every picture, pose and mesh update reaches the screen about one tracking step later (measured on the Radeon 680M: 12.9 to 15.4-15.9 frames a second, 80 to 130 ms). With it on, `dropped_frames` in the engine's `live_stats()` also counts a frame taken ahead and then not processed (a rewind, a pause, the scan's end); the recording has every frame either way.
 - Compaction: while the app is idle (no scan, calibration or job, none held) a recording's `.pgm` frames become PNG files in the background and `frames.csv` names them; anything starting stops it within a frame. While it is under way `meta.json` holds `compacting` {`pgm_frames`, `deleted`, `bytes_before`, `bytes_after`} and `frame_format` stays `"pgm"` or `"mixed"`; when done, `compacted` {`done`, `frames`, `bytes_before`, `bytes_after`, `when`, `unconverted`} and `frame_format` `"png"` (`"mixed"` when `unconverted` names frames that could not be read and were kept as they are). A reader that finds a listed frame file gone reads the same frame's other file.
 
-## The whole calibration from one recording (kind `sweep`, since 2026-12-25; the screen is not built yet)
+## The whole calibration from one recording (kind `sweep`, since 2026-12-25)
 
 The board lies flat, the person records while moving slowly over it and follows one hint at a time; cameras, lasers and motion sensor come from the same pictures (`ohs/server/calib_sweep_session.py`,
 `calib_sweep_live.py`, `calib_sweep_result.py`; engine `ohs/app/calib_sweep.py`). It needs no calibration. Without a control board only the cameras are calibrated.

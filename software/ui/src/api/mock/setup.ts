@@ -9,6 +9,7 @@ import type {
   CalibKind,
   CalibResult,
   CalibTarget,
+  SweepPart,
   CameraProbe,
   DevicesProbe,
   LaunchCheck,
@@ -758,6 +759,44 @@ export class MockSetup {
         this.host.log("info", "The camera reloaded the new calibration");
       }
     }
+    this.broadcast();
+    return { path: d.path, backup: d.backup, notes };
+  }
+
+  /** Record and move: what Save wrote (mock/sweep.ts); the parts left out keep their older calibration, carried over. */
+  recordSweep(parts: SweepPart[], r: CalibResult, session: string | null, lasers: string[]): { path: string; backup: string | null; notes: string[] } {
+    const t = this.target();
+    const d = this.data(t);
+    const when = nowIso();
+    const notes: string[] = [];
+    const info = (p: SweepPart, summary: string): PartInfo => {
+      const x = r.parts?.[p];
+      const weak = x && (x.grade === "usable" || x.grade === "poor") ? { grade: x.grade, verdict: x.text } : {};
+      return { when, summary, session, ...weak };
+    };
+    d.parts.stereo = info("cameras", "0.21 px · 58 pictures of one recording");
+    const old = { lasers: d.parts.lasers, imu: d.parts.imu };
+    for (const p of ["lasers", "imu"] as const) {
+      const name = p === "imu" ? "motion sensor" : "lasers";
+      if (parts.includes(p)) {
+        const grade = r.parts?.[p]?.grade;
+        if (grade !== "good") notes.push(old[p] ? `The older calibration of the ${name} was replaced by the new one, which is only ${grade}.` : `The new calibration of the ${name} is only ${grade}.`);
+        d.parts[p] = info(p, p === "imu" ? "one recording · 0.06°" : `0.05 mm · all ${lasers.length} planes`);
+        if (p === "lasers") d.planes = [...lasers];
+      } else if (old[p]) {
+        notes.push(p === "imu"
+          ? "The motion sensor calibration was carried over to the new camera calibration: it was turned with the new camera calibration, which is exact as long as the motion sensor has not moved on the scanner."
+          : "The laser calibration was carried over to the new camera calibration: the recording of that step is no longer kept, so the laser lines were moved over with the change of the left camera's calibration, which shifts the laser points by up to 0.02 mm at 300 mm.");
+      } else notes.push(`The ${name} ${p === "imu" ? "is" : "are"} not calibrated yet.`);
+    }
+    d.baseline = 60.04;
+    d.lastCheck = null;
+    d.backup = d.exists ? `${d.path}.bak` : null;
+    if (d.backup) notes.push("The previous calibration is kept as calibration.json.bak.");
+    d.exists = true;
+    d.modified = when;
+    const dev = this.host.device();
+    if (t === "device" && dev.connected && dev.source === "camera") this.host.patchDevice({ calibration: this.deviceCalibration() });
     this.broadcast();
     return { path: d.path, backup: d.backup, notes };
   }

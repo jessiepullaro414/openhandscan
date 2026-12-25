@@ -15,6 +15,7 @@ On this page:
 - [Step 5: Lasers](#step-5-lasers)
 - [Step 6: Motion sensor (IMU)](#step-6-motion-sensor-imu)
 - [Step 7: Calibration check](#step-7-calibration-check)
+- [Calibrate in one recording (new)](#calibrate-in-one-recording-new)
 - [Read a calibration result](#read-a-calibration-result) and [go back to the previous calibration](#go-back-to-the-previous-calibration)
 - [Done: scan your first object](#done-scan-your-first-object)
 - [The calibration status after connecting](#the-calibration-status-after-connecting)
@@ -37,6 +38,8 @@ The wizard has seven steps. Open it with **Setup** in the sidebar.
 | **Motion sensor (IMU)** | The motion sensor keeps tracking steady on fast sweeps and plain surfaces. | 2 min |
 | **Calibration check** | A two-minute check that the saved calibration is still valid after a knock or a hot day in the car. | 2 min |
 
+There is also a new way that does steps 4, 5 and 6 together: [Calibrate in one recording](#calibrate-in-one-recording-new). Use whichever you like.
+
 You can scan once the **Cameras** step is done. The other steps make scans better. Every step can be redone on its own.
 
 You can run the whole wizard with the simulator first (see [getting-started.md](getting-started.md#try-the-simulator)). While the simulator is connected, the wizard shows a **Simulator** chip: it calibrates the virtual scanner into a file of its own, and your real scanner's calibration is never touched.
@@ -55,6 +58,7 @@ On the left, a list of the steps stays in view on every Setup page, with the sta
 - **Start setup** or **Continue setup**, which opens the first step still to do. When every step is done it shows **Scan your first object** and **Run the check** instead;
 - the calibration status strip (see [The calibration status after connecting](#the-calibration-status-after-connecting));
 - **The steps**: one card per step with its state and a button (**Start**, **Continue**, **Redo**, **Fix** or **Open**);
+- **Calibrate in one recording**: a new way to do steps 4, 5 and 6 together (see [below](#calibrate-in-one-recording-new));
 - **Calibration file**: where the calibration is saved, when, the previous version, which parts are calibrated, the image size, the distance between the cameras, and the board;
 - **Reminder**: the switch **Show the setup card on Home**;
 - **Advanced: the same steps from the command line**: the `ohs` command for each step, with a copy button.
@@ -372,6 +376,46 @@ The result is one of four:
 
 Press **Done** to close the result, or **Run the calibration check again**. A check result cannot be saved, because nothing changes. On the Setup overview, the check step then reads that the cameras were fine and the lasers were not checked, with the same advice.
 
+## Calibrate in one recording (new)
+
+Instead of taking views one by one you press **Record** and move the scanner slowly over the board, doing the one thing the screen says. The app picks the pictures it needs and works out the cameras, the lasers and the motion sensor from the same recording. It is the card **Calibrate in one recording** under the steps on the Setup overview, and **In one recording** in the step list.
+
+> **New, and tested on simulated recordings only so far.** The steps above stay as they are. Until you have saved a new calibration, the one you use now does not change, and the result says how the new one compares with it.
+
+You need the printed board from [Print targets](#step-3-print-targets), a flat table with good light, about 2 minutes, and a few minutes more for the computer. Let the scanner warm up first, as for the other steps. Without the control board only the cameras are calibrated.
+
+> **Laser safety.** The lasers flash on and off, a little more than once a second, while you record. They are Class 3R: keep the scanner pointed at the board, never at eyes or anything shiny.
+
+1. Lay the board **flat** on the table. A sheet that curls or is wavy spoils the calibration, and the app cannot always tell: fix it to something flat, such as a piece of glass.
+2. Press **Start**. The pictures appear; no laser is lit yet. Point the scanner at the board from about 35 cm (14 in).
+3. Press **Record**, the space bar or the trigger. Hold the scanner quite still for 2 seconds.
+4. Move slowly and do what the big hint says, one thing at a time: to a place, closer, farther away, tilted to one side. The arrow shows the way to move or tilt the scanner, as you see it.
+5. At the end it asks you to turn the scanner quicker in all directions for a few seconds, for the motion sensor. Then it stops by itself. **Stop**, the space bar or the trigger stop it sooner.
+6. Put the scanner down while the app works it out. You can leave the page meanwhile.
+
+![Recording: the hint "Move the scanner to the right and towards you" with an arrow, the left camera's picture with a blue box where the board should get to, the ticks for places, tilts, distances and laser lines, and the Stop button](images/setup-one-recording.png)
+
+*Recording in the demo. The blue box is where the board should get to in the picture.*
+
+The hints are read aloud, so you can watch the board and not the screen. The app uses only a voice that is on your computer, and nothing goes to the internet; without an English voice a soft tone marks each new hint. The speaker button at the top mutes both and is remembered. The ticks only show what is done: there is nothing to work through yourself.
+
+### The result
+
+| It says | What to do |
+|---|---|
+| **Good calibration** | Press **Save**. |
+| **Almost there** | Something is still missing, and the text says what. **Record again** makes a short recording that adds to the first. The save button beside it keeps the parts that are good already. |
+| **The cameras and lasers are good** (or other parts) | One part does not fit. Save keeps the good ones. **Record again** measures only the other part anew. If it fails a second time, the app names the step of its own to use instead. |
+| **Record it again** | The cameras do not come out well, and the text says what to check. The next recording starts afresh. |
+
+**Save anyway** also saves parts that are not good. It asks first and says what that costs. Parts that are not saved keep their older calibration where it can be carried over to the new cameras.
+
+Good to know:
+
+- Leaving the page while recording stops the recording, switches the lasers off and works out what there is. With under 3 seconds recorded it just ends. Closing the app ends the calibration.
+- The recordings stay on the disk, in `~/OpenHandScan/scans/calibration/`, and can be over 1 GB each. The app never deletes them.
+- If the screen says **The lasers may still be on**, look at the scanner. If a laser still shines, flip the kill toggle on the back cover or unplug the scanner's USB cable.
+
 ## Read a calibration result
 
 ![A camera calibration result with its grade, the numbers and the advice](images/setup-camera-result.png)
@@ -521,6 +565,10 @@ The other boxes:
 | **Calibrate the cameras first** | Lasers, motion sensor and check build on the camera calibration. | Press **Go to Cameras**. |
 | **A scan is running** | A scan and a calibration never run together. | Stop the scan first. |
 | **The motion sensor step needs the control board** | The IMU is on the control board. | Connect it, or skip this step. |
+| **It had stopped already. Press again to record.** | You pressed the trigger just after the recording had stopped by itself. | Nothing, or press again to add a recording. |
+| **Press Record on the screen to record again.** | The recording could not be worked out, so the trigger does not start another one. | Read what the page says, then press **Record**. |
+| **That was too short to use. Press Record and move for about a minute.** | Fewer than 3 seconds were recorded. | Press **Record** and go on until it stops by itself. |
+| **The control board disconnected. If the lasers are still lit after 2 seconds, unplug the scanner.** | The app lost the board and cannot know what the lasers do. The board switches them off by itself after about 1.5 seconds. | Look at the scanner. Check the USB cable, then press **Connect** again. |
 | **The … calibration is in progress** / **Your … result isn't saved yet** | Another calibration session is open. One runs at a time. | Press **Review it** or **Continue …**, or discard it and start this one. |
 | **Not captured:** … | The view could not be used. | Follow the reason, for example move or hold the board still. |
 | **Too close to view 3: move or tilt the board** | The board is where a view already is. Nothing is taken there. | Move or tilt the board to a new spot. |

@@ -370,10 +370,11 @@ export type MeshHeader = {
 
 export type CalibKind = "stereo" | "lasers" | "imu" | "check";
 /** Every session kind: the four calibrations and laser focusing ("focus", FEATURE_PLAN X4m), which calibrates nothing. */
-export type CalibSessionKind = CalibKind | "focus";
+/** "sweep": cameras, lasers and motion sensor from one recording ("record and move"). */
+export type CalibSessionKind = CalibKind | "focus" | "sweep";
 /** "sim" while the simulator is connected (a sandbox file), "device" otherwise. */
 export type CalibTarget = "device" | "sim";
-export type SimScene = "demo" | "calib_stereo" | "calib_lasers" | "calib_imu" | "calib_check";
+export type SimScene = "demo" | "calib_stereo" | "calib_lasers" | "calib_imu" | "calib_check" | "calib_sweep";
 
 export type LaunchCheckState = "running" | "ok" | "drift" | "unknown";
 export type LaunchCheck = {
@@ -555,7 +556,7 @@ export type CalibAdvice = { text: string; action: CalibAdviceAction | null };
 export type CalibGrade = "excellent" | "good" | "usable" | "poor" | "failed";
 
 export type CalibResult = {
-  kind: CalibKind;
+  kind: CalibKind | "sweep";
   ok: boolean | null; // a check only: null = the cameras passed and the lasers were not checked (neither a pass nor a failure)
   grade: CalibGrade;
   headline: string; // e.g. "Excellent stereo calibration"
@@ -574,7 +575,19 @@ export type CalibResult = {
   rows_mended_px?: number;
   /** check only, with rows_mended_px: what the check says when Make mesh cannot correct it (the setting off since). */
   verdict_unmended?: string;
+  // ---- "sweep" only (ohs.server.calib_sweep_result.sweep_result)
+  parts?: Partial<Record<SweepPart, { grade: CalibGrade; ok: boolean; text: string }>>;
+  /** What is still missing, the most telling first; `text` is the sentence for the person. */
+  missing?: { part: SweepPart; what: string; text: string }[];
+  /** How it stands against the calibration in use, one sentence. */
+  compared?: string | null;
+  worse?: SweepPart[];
+  saves?: SweepSaves;
+  next?: { anew: boolean; redo: SweepPart[] };
 };
+
+/** What Save writes: `now` a plain Save, `anyway` with force; `kept`: older parts a plain Save carries over. */
+export type SweepSaves = { now: SweepPart[]; anyway: SweepPart[]; kept: SweepPart[] };
 
 export type CalibPlaneRow = {
   name: string; // "vertical", "vertical_2", ...
@@ -603,12 +616,73 @@ export type CalibSession = {
   job_id: string | null; // the solve job
   result: CalibResult | null;
   recording: string | null; // folder of the captured views
-  saved: { path: string; backup: string | null; notes: string[] } | null;
+  saved: { path: string; backup: string | null; notes: string[]; /** "sweep" only */ parts?: SweepPart[] } | null;
   lasers?: string[]; // the configured line lasers (config [lasers] lines)
   /** lasers: each view also gets a frame per laser with only that laser lit (each laser on its own wire). */
   one_at_a_time?: boolean;
   /** Laser focusing only: the laser being focused and each laser's widths so far. */
   focus?: FocusSessionInfo;
+  /** Record and move only. */
+  sweep?: SweepSessionInfo;
+};
+
+// ------------------------------------------------------------------ record and move (kind "sweep")
+export type SweepPart = "cameras" | "lasers" | "imu";
+export type SweepStage = "light" | "still" | "moving" | "turning";
+export type SweepSessionInfo = {
+  parts: SweepPart[];
+  stage: SweepStage | null;
+  say: string | null; // why it is where it is
+  recordings: string[];
+  used: number;
+  min_s: number;
+  max_s: number;
+  anew: boolean; // the next recording starts afresh
+  redo: SweepPart[]; // the next recording measures these anew
+  waiting: boolean; // a result that can be saved is kept while something newer is recorded or worked out
+  can_record: boolean;
+  can_solve: boolean;
+  /** true: the control board confirmed the last off; false: it did not; null: no lasers here, or lit in turn while
+   * recording. Missing from an older server. */
+  lasers_off?: boolean | null;
+};
+/** The one thing to do now. `where`, `region` and the counts are the camera's; `text` is the person's. */
+export type SweepHint = {
+  text: string;
+  what: string; // ready, light, done, lighting, slower, board, more, tilt, distance, place, laser, sensor, still, turning
+  part?: SweepPart | null;
+  where?: string | number[] | null;
+  distance?: string | null;
+  picture?: "left" | "right" | null;
+  have?: number | null;
+  want?: number | null;
+  region?: [number, number, number, number] | null;
+};
+export type SweepCount = { have: number; want: number };
+export type SweepTilt = "left" | "right" | "up" | "down";
+export type SweepDistance = "near" | "middle" | "far";
+export type SweepLaser = { name: string; label: string; near: boolean; far: boolean };
+/** `sweep` of the live `calib` message; from `to_go` on only while recording. */
+export type SweepLive = {
+  stage: SweepStage | null;
+  seconds: number;
+  min_s: number;
+  max_s: number;
+  hint: SweepHint | null;
+  board: { left: number; right: number; seen: boolean };
+  distance_mm: number | null;
+  tilt_deg: number | null;
+  speed_px_s: number | null;
+  too_fast: boolean;
+  lasers_on: boolean;
+  outline: number[][] | null; // the board in the left picture: 4 points [u, v]
+  to_go?: number;
+  pictures?: number;
+  map?: { left: number[]; right: number[]; want: number }; // 3 x 3, rows from the top: the share reached
+  tilts?: Record<SweepTilt, SweepCount>;
+  distances?: Record<SweepDistance, SweepCount>;
+  lasers?: SweepLaser[];
+  turning?: SweepCount | null;
 };
 
 // ------------------------------------------------------------------ laser focusing (kind "focus", FEATURE_PLAN X4m)
@@ -760,6 +834,7 @@ export type CalibLive = {
   target_views: [number, number];
   imu: CalibImuLive | null;
   focus?: FocusLive;
+  sweep?: SweepLive; // kind "sweep": sent with type, t, kind, state, image_size, fps and frame_t alone
   /** A usable frame that is a new view (false: too close to a captured one, so no ring and no "Good spot"); null when
    * not usable or not capturing; missing from an older server. */
   new?: boolean | null;

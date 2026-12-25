@@ -13552,7 +13552,7 @@ Both fail, so neither is in the program. The smooth bend is dropped. The free on
 one recording with the sheet loose and one with it glued to glass, with a rule that leaves out the angle between the cameras (that moves by itself; its spread did not shrink).
 **Not shown:** the true focal length, and that the board is why scans read small: solved flat, the eight are off both ways (-1.7 to +1.9 %).
 
-## The whole calibration from one recording: the server's part (no screen yet, 2026-12-25)
+## The whole calibration from one recording: the server and the screen (2026-12-25)
 
 **On the simulator only: no real board, laser or hand has met it.** All lasers go on and off in turn (0.35 s each) while the person moves; each picture's light is told from its own time, and pictures from 40 ms before to 80 ms after a switch
 are not recorded. One hint at a time; it stops by itself. Rules set before the numbers:
@@ -13574,6 +13574,8 @@ are not recorded. One hint at a time; it stops by itself. Rules set before the n
 - After the mends: five new sessions, four good at the first try, one after 16 s more; one of the four ran to the 4 minutes, because the live list could not tell the two upright lasers apart. Mended; five more: 5 of 5, 91 to 121 s; two more after the last mends, 98 and 141 s.
 - **A fault of the engine, found here:** a slow steady turn passed for "still" in the solves that judge the motion sensor, so "hold still" was asked for however long the turning: 3 of 36 made-up cases good before, 42 of 42 after.
 - A laser's end that was recorded but not among the engine's chosen pictures is looked for before it is asked for again. The 14 real recordings come out the same with both changes.
+- **The screen** (Setup, In one recording) was gone through by hand on the real server with the simulator, from Start to Save. Leaving it while recording stops the recording and works it
+  out; closing the window ends it; it says that the lasers are off only when the board confirmed it. The Focus page had never been sent its camera picture: it is now.
 - A part that does not come out no longer costs the good ones: cameras and lasers can be saved when the motion sensor does not match.
 
 **Open.** The motion sensor fails in five of the seven real recordings (made for another step). One that sits loose by 3 deg is called good (0.05 deg, bar 0.15); 15 deg is found. Lasers saved here are moved over by a later Cameras step, not

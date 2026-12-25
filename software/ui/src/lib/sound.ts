@@ -61,6 +61,34 @@ export function playFocusTone(hz: number, volume = 0.18): void {
   }
 }
 
+/** Record and move: soft notes one after the other, `notes` as [Hz, start in s]. */
+function playNotes(notes: [number, number][], length: number, volume: number): void {
+  const c = context();
+  if (!c || c.state !== "running") return;
+  try {
+    for (const [hz, at] of notes) {
+      const t0 = c.currentTime + 0.005 + at;
+      const osc = c.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(hz, t0);
+      const g = c.createGain();
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(volume, t0 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + length);
+      osc.connect(g).connect(c.destination);
+      osc.start(t0);
+      osc.stop(t0 + length + 0.02);
+    }
+  } catch {
+    /* audio is a nicety */
+  }
+}
+
+/** A new hint, when the PC has no voice of its own to read it. */
+export const playHintTone = (): void => playNotes([[660, 0]], 0.28, 0.16);
+/** The recording is over: three rising notes, unlike any hint. */
+export const playDoneSound = (): void => playNotes([[523, 0], [659, 0.16], [784, 0.32]], 0.5, 0.2);
+
 /** A soft two-part mechanical click with a faint tone, ~90 ms. */
 export function playCaptureClick(volume = 0.5): void {
   const c = context();

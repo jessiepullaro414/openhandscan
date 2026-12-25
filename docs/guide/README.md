@@ -59,6 +59,7 @@ Each page ends with a table "Messages on this page": the warnings and messages y
 | try the app without a scanner | [Try the simulator](getting-started.md#try-the-simulator) |
 | connect the scanner | [Step 1: Connect](setup.md#step-1-connect) |
 | calibrate the cameras | [Step 4: Cameras](setup.md#step-4-cameras) |
+| calibrate everything with one recording | [Calibrate in one recording](setup.md#calibrate-in-one-recording-new) |
 | know whether my calibration is still good | [The calibration status after connecting](setup.md#the-calibration-status-after-connecting) |
 | start, pause or stop a scan | [Start a scan](scanning.md#start-a-scan), [Pause, rewind and stop](scanning.md#pause-rewind-and-stop) |
 | know what to do when tracking is lost | [If tracking is lost](scanning.md#if-tracking-is-lost) |

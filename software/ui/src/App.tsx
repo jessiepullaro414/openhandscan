@@ -9,7 +9,8 @@ import { TopBar } from "./components/shell/TopBar";
 import { Spinner } from "./components/ui/Feedback";
 import { reconnectLive } from "./api/live";
 import { pageKey } from "./lib/pageKey";
-import { paths, Redirect, useRoute, type Route } from "./lib/router";
+import { opensPage } from "./lib/sweep";
+import { navigate, parseRoute, paths, Redirect, useRoute, type Route } from "./lib/router";
 import { DevicePage } from "./pages/DevicePage";
 import { HomePage } from "./pages/HomePage";
 import { NotFoundPage } from "./pages/NotFoundPage";
@@ -150,6 +151,17 @@ export function App() {
     const calib = useCalib.getState();
     if (closesOnLeave(calib.session, from, route)) void calib.cancel();
   }, [route]);
+
+  // Record and move: no recording (and no laser lit) without its page, also when the scanner's trigger starts it.
+  useEffect(
+    () =>
+      useCalib.subscribe((s, p) => {
+        if (s.session === p.session) return;
+        const at = parseRoute(location.hash);
+        if (opensPage(p.session, s.session, at.name === "setup" && at.step === "sweep", s.action === "sweep_record")) navigate(paths.setup("sweep"));
+      }),
+    [],
+  );
 
   const unreachable = !health && !everOpen && !!healthError?.unreachable;
   // A crash on one wizard step clears when you go to another step.
