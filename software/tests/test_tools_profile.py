@@ -64,6 +64,25 @@ def test_the_report_names_the_stage_and_the_function(found):
     assert "== one" in t and "made_up.py:spin" in t
 
 
+def test_the_tree_goes_from_the_caller_to_the_called(found):
+    t = [q for q in M.tree(found, "one") if "made_up.py" in q]
+    at = [q.index("made_up.py") for q in t]
+    assert "both" in t[0] and at[0] < at[1] == at[2]
+
+
+def test_make_meshs_step_is_read_from_the_stack(tmp_path):
+    d = tmp_path / "ohs" / "server"
+    d.mkdir(parents=True)
+    f = d / "processing.py"
+    f.write_text("import time\nclass ProcessManager:\n    def _do_refine(self):\n        time.sleep(0.6)\n", encoding="utf-8")
+    space: dict = {}
+    exec(compile(f.read_text(encoding="utf-8"), str(f), "exec"), space)
+    with M.Profiler() as p:
+        p.stage = "other"
+        space["ProcessManager"]()._do_refine()
+    assert p.result()["stages"]["refine"]["wall"] == pytest.approx(0.6, abs=0.2)
+
+
 def test_library_code_is_not_the_engines():
     p = M.Profiler()
     assert p._name(pytest.approx.__code__) is None

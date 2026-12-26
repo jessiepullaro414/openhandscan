@@ -37,6 +37,7 @@ from memory_peaks import Counters, process_memory  # noqa: E402
 MAX_S = 7200.0
 CPU_EVERY_S = 0.25
 _ROOT = "ohs"
+_STEP = "ProcessManager._do_"  # ohs/server/processing.py: _do_track, _do_straighten, ...
 _WAITS = {"wait", "_wait_for_tstate_lock", "get", "select", "_select", "acquire", "join", "result", "sleep", "_worker",
           "accept", "poll", "_poll", "_run_once"}
 
@@ -97,9 +98,8 @@ class Profiler:
             stop = self._stop.wait(self.every)
             now = time.perf_counter()
             dt, last = now - last, now
-            stage = self.stage
+            looks, top = [], None
             alive = {t.ident: t for t in threading.enumerate()}
-            top = None
             for ident, frame in sys._current_frames().items():
                 t = alive.get(ident)
                 if ident in own or t is None:
@@ -116,9 +116,12 @@ class Profiler:
                 if not path:
                     continue
                 name = t.name.rstrip("0123456789").rstrip("-_ ") or "thread"
-                held.append((dt, stage, name, t.native_id, path, line, leaf in _WAITS))
+                looks.append((name, t.native_id, path, line, leaf in _WAITS))
                 if any(q.startswith("server/processing.py") for q in path):
                     top = path
+            found = next((q for q in reversed(top or []) if _STEP in q), None)  # Make mesh's own step functions
+            stage = self.stage if found is None else found.split(_STEP, 1)[1].split(".")[0]
+            held += [(dt, stage, *q) for q in looks]
             s = self.stages[stage]
             s["wall"] += dt
             s["ticks"] += 1
@@ -139,7 +142,8 @@ class Profiler:
         pid = os.getpid()
         counters, private, t_gpu = Counters(pid), None, 0.0
         while not self._stop.wait(0.1):
-            m, s, top = process_memory(pid), self.stages[self.stage], self._top
+            m, top = process_memory(pid), self._top
+            s = self.stages[top[0] if top else self.stage]
             if m is None:
                 break
             s["private"], s["ws"] = max(s["private"], m["commit"]), max(s["ws"], m["ws"])
@@ -201,6 +205,42 @@ class Profiler:
 
 # -------------------------------------------------------------------- the report
 
+def tree(res: dict, stage: str, least: float = 0.015) -> list[str]:
+    """The busiest thread's time in ``stage`` from the outermost engine function down, parts under ``least`` left out."""
+    rows = [r for r in res["paths"] if r[0] == stage]
+    sums: dict = defaultdict(float)
+    for r in rows:
+        sums[r[1]] += r[3]
+    jobs = [t for t in sums if t == "ohs-job"] or sorted(sums, key=lambda t: -sums[t])[:1]
+    if not jobs:
+        return []
+    whole, nodes = sums[jobs[0]], defaultdict(lambda: [0.0, 0.0, 0.0])
+    for r in rows:
+        if r[1] != jobs[0]:
+            continue
+        q = tuple(r[2].split(" > "))
+        for k in range(1, len(q) + 1):
+            nodes[q[:k]][0] += r[3]
+            nodes[q[:k]][1] += r[4]
+        nodes[q][2] += r[3]
+    kids: dict = defaultdict(list)
+    for k in nodes:
+        kids[k[:-1]].append(k)
+    out = [f"\n== {stage or '-'}: thread {jobs[0]} from the outside in, {whole:.0f} s", f"{'wall s':>8s} {'share':>6s} {'cpu s':>7s} {'own s':>7s}"]
+
+    def walk(at: tuple, depth: int) -> None:
+        for k in sorted(kids[at], key=lambda q: -nodes[q][0]):
+            w, c, own = nodes[k]
+            if w < least * whole:
+                continue
+            lone = own < 0.01 * whole and sum(nodes[q][0] >= least * whole for q in kids[k]) == 1
+            if not lone:  # a function that only passes the work on is left out
+                out.append(f"{w:8.1f} {100 * w / whole:5.1f}% {c:7.1f} {own:7.1f}  {'  ' * depth}{k[-1]}")
+            walk(k, depth + (not lone))
+    walk((), 0)
+    return out
+
+
 def text(res: dict, top: int = 25) -> str:
     out = []
     total = sum(s["wall"] for s in res["stages"].values())
@@ -213,6 +253,7 @@ def text(res: dict, top: int = 25) -> str:
     for stage, s in sorted(res["stages"].items(), key=lambda q: -q[1]["wall"]):
         if s["wall"] < 0.02 * total:
             continue
+        out += tree(res, stage)
         out.append(f"\n== {stage or '-'} ({s['wall']:.0f} s): functions, with all they call | own: without the engine functions they call")
         out.append(f"{'wall s':>8s} {'cpu s':>8s} {'own wall':>9s} {'own cpu':>8s}  thread / function")
         for r in [r for r in res["functions"] if r[0] == stage][:top * 2]:
@@ -265,9 +306,9 @@ def main() -> int:
                      data_dir=work / "data", config_path=work / "config.toml")
     t0 = time.time()
     prof = Profiler(a.every_ms)
+    prof.stage = "other"
     with ServerThread(app) as srv, prof:
         url = f"{srv.url}/api/projects/{pid}/scans/{sid}/process"
-        prof.stage = "start"
         r = requests.post(url, json={}, timeout=60)
         r.raise_for_status()
         job = r.json()
@@ -276,8 +317,6 @@ def main() -> int:
                 raise SystemExit(f"not done after {MAX_S:.0f} s")
             time.sleep(0.5)
             job = requests.get(f"{srv.url}/api/jobs/{job['id']}", timeout=60).json()
-            st = requests.get(url, timeout=60).json()["stages"]
-            prof.stage = next((k for k, v in st.items() if v.get("state") == "running"), prof.stage)
         stages = requests.get(url, timeout=60).json()["stages"]
     res = prof.result()
     res["job"] = {k: job.get(k) for k in ("state", "message", "error")}
