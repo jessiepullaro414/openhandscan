@@ -13669,6 +13669,29 @@ first: both skirts of both scans nearer by over 0.1 mm.) With the cloth's spots 
 **Left out**, nothing of it is in the tree. **Not known:** which of lasers and spots is right; an engine scan, which has no cloth and much texture; real threads or a hand in view (made-up ones did no harm at 4 px). On 190551 many cloth
 spots were taken for the part's. The right picture's spots lie up to 0.7 px off in height, differently across the picture, which looks like a small angle between the cameras.
 
+## Live tracking started from the picture, off against on, on the three engine scans (stays off, 2026-12-26)
+
+`[live] picture_start` on the NVIDIA laptop, first 120 s of each scan replayed at the pace it was recorded, at normal speed and with 150 ms added to every picture (a stand-in for a slow PC). Two pairs a case, the order swapped in
+the second, other programs under 15 % of the processor, pictures thrown away instead of recorded. Rules fixed before. A re-lock is wrong when it lies over 10 mm from Make mesh's path. Mean of two runs:
+
+| scan | added | time lost, off -> on | pictures followed a second, off -> on | wrong re-locks, off -> on |
+|---|---|---|---|---|
+| slow scan ("Scan 3") | 0 | 0.0 -> 0.0 % | 29.1 -> 26.0 | 0 -> 0 |
+| front | 0 | 0.0 -> 0.0 % | 30.0 -> 26.4 | 0 -> 0 |
+| whole engine | 0 | 0.1 -> 0.0 % | 28.6 -> 23.4 | 0 -> 0 |
+| slow scan | 150 ms | 0.1 -> 0.0 % | 4.3 -> 4.2 | 0 -> 0 |
+| front | 150 ms | 0.1 -> 0.0 % | 4.3 -> 4.2 | 0 -> 0 |
+| whole engine | 150 ms | 44.8 -> 32.0 % (52.7, 36.9 -> 20.2, 43.8) | 4.3 -> 4.2 | 3 -> 7 in two runs |
+
+- No more time lost and no more wrong re-locks at normal speed: met, but there was hardly anything to lose. At most 10 % fewer pictures followed: **not met** on any of the three (11, 12 and 18 %).
+- Time lost halved where it is 10 % or more: only the whole engine with 150 ms counts; **not met**, and two equal runs differ by more than off and on do.
+- It stays off. It costs pictures when tracking is well, and its help on a slow PC, seen on the pistons (2026-12-19), is not shown on the engine.
+
+**What recording costs.** Same laptop, quiet, setting off, whole engine: writing compressed pictures (PNG) while scanning leaves 20.3 to 21.2 followed pictures a second against 28.6 with none written. Three runs of 120 s recorded to the
+end with at most 43 MB waiting; the recorder stopped in one of eight earlier runs, all on a loaded PC. Uncompressed recording, used with 84.5 GB or more free, was not measured here.
+
+**Not known:** the setting together with recording; the real scanner; more than 120 s; more than two runs a case.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
