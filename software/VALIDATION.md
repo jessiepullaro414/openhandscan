@@ -13685,6 +13685,7 @@ the second, other programs under 15 % of the processor, pictures thrown away ins
 
 - No more time lost and no more wrong re-locks at normal speed: met, but there was hardly anything to lose. At most 10 % fewer pictures followed: **not met** on any of the three (11, 12 and 18 %).
 - Time lost halved where it is 10 % or more: only the whole engine with 150 ms counts; **not met**, and two equal runs differ by more than off and on do.
+- The 3 and 7 wrong re-locks are three jumps of about 100 mm at nearly the same moment, the rest repeats of the same wrong place: in one of two runs with it off, in both with it on. Too few to tell the two apart.
 - It stays off. It costs pictures when tracking is well, and its help on a slow PC, seen on the pistons (2026-12-19), is not shown on the engine.
 
 **What recording costs.** Same laptop, quiet, setting off, whole engine: writing compressed pictures (PNG) while scanning leaves 20.3 to 21.2 followed pictures a second against 28.6 with none written. Three runs of 120 s recorded to the
