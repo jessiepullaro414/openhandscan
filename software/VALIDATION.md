@@ -13631,6 +13631,44 @@ fused surface over the whole scan. Two fits of the same scan give shifts 0.4 mm 
 made right before a scan can tell.
 
 
+## The part's own texture as markers in the path fit (study, left out, 2026-12-26)
+
+**The question.** Can natural spots in the pictures (scratches, print, casting grain) do the work of stuck-on dots when Straighten finds the path? They were to be one more term of the joint fit beside tracking, depth
+and laser lines. Six recorded scans (tuned on 161108, 102258, 191005; held back 234955, 160348, 190551), processor only. Rules and form were fixed before the held-back scans were fitted.
+
+**There are enough spots, but most are not on the part.** 74 to 100 % of the fit's moments have 30 good spots or more. Only 18 to 36 % of the good spots lie on the part, the rest on the cloth under it; on the part alone one
+scan of six would have passed. Few are found again on a later pass.
+
+**In the fit** (the part's spots only, 4 px a sighting, none from a moment with fewer than 15):
+
+| rule | answer | numbers |
+|---|---|---|
+| laser points no fit saw: median 10 % better, none over 0.02 mm worse | not met | held back: 0.508 -> 0.506, 0.571 -> 0.573, 1.380 -> 1.379 mm |
+| or: the check accepts two more scans | not met | 3 of 6 without spots, 2 with |
+| spots left out of the fit miss by 20 % less | not met | one scan has enough pairs: 0.884 -> 0.722 mm, 18 % |
+| no 15 s block worse | met on the held-back scans | on 191005 five blocks worse, up to 0.25 mm |
+| simulated scans, true error no more than 0.03 mm worse | met, says little | too few spots there to be used at all |
+| Straighten at most half as long again | not met | 191005 69 % longer, the others measured 18 to 38 % |
+
+At 1 px the spots pull harder. The laser points no fit saw then get 15 and 17 % worse on 161108 and 102258, 20 % better on 191005 and stay within 3 % on the held-back scans. Why lasers and spots ask for different paths was
+not found.
+
+**The laser rule is partly blind here.** Made-up correct spots bring the true error on five simulated scans from about 0.3 to 0.1 mm while the unseen laser points do not change: they cannot see a slide along a flat face. So the
+calipers were asked too. Circle through the laser points of the two piston skirts, whole scan, in brackets the same with each half of the laser points:
+
+| | calipers | joint fit | with spots, 4 px | with spots, 1 px |
+|---|---|---|---|---|
+| 161108 upper | 83.47 | 84.57 (84.09, 83.76) | 84.38 (84.07, 83.85) | 83.86 (83.90, 83.82) |
+| 161108 lower | 84.70 | 84.86 (84.81, 83.71) | 84.96 (85.02, 84.06) | 85.24 (84.65, 84.06) |
+| 190551 upper | 83.47 | 83.72 (84.19, 84.11) | 83.65 (83.83, 84.29) | 83.19 (83.10, 83.72) |
+| 190551 lower | 84.70 | 82.30 (82.91, 82.92) | 82.76 (82.71, 82.90) | 82.92 (82.45, 83.01) |
+
+At 1 px one skirt of each scan comes nearer by 0.6 to 0.7 mm, 161108's lower goes 0.4 mm farther off and 190551's upper stays as far off as it was. The halves of one fit differ by up to 1.1 mm. No gain is shown. (The rule written
+first: both skirts of both scans nearer by over 0.1 mm.) With the cloth's spots too, 190551 shrinks to 82.23 and 81.82: spots on what lies under the part can do harm.
+
+**Left out**, nothing of it is in the tree. **Not known:** which of lasers and spots is right; an engine scan, which has no cloth and much texture; real threads or a hand in view (made-up ones did no harm at 4 px). On 190551 many cloth
+spots were taken for the part's. The right picture's spots lie up to 0.7 px off in height, differently across the picture, which looks like a small angle between the cameras.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
