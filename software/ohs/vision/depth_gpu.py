@@ -88,8 +88,8 @@ latency and instruction issue, not by memory bandwidth (removing all their DRAM 
 nothing), and their local-memory layouts are padded against bank conflicts. Device memory: about
 ``W * H * (2 * ND + 64)`` bytes (450 MB at 1280x800), allocated at the first frame.
 
-Packed kernels (``GpuTuning.vertical`` / ``horizontal`` = ``"packed"``; ``"team"``, the kernels described
-above, is the default until the packed ones are measured on both cards)
+Packed kernels (``GpuTuning.vertical`` / ``horizontal`` = ``"packed"``, the default since 2026-12-27; ``"team"``:
+the kernels described above)
 --------------------------------------------------------------------------------------------------------
 The same results bit for bit from fewer instructions and fuller work-groups (``_SOURCE_PACKED``):
 
@@ -105,7 +105,8 @@ The same results bit for bit from fewer instructions and fuller work-groups (``_
 * ``scratch`` of the vertical kernel is kept group by group (the same bytes in all).
 
 Where they do not fit a device (work-group size, local memory; also when only the built program shows it, or it
-does not build) the matcher takes the team kernels.
+does not build) the matcher takes the team kernels. Measured per 1280x800 pair at 304 disparities (packed against
+team, VALIDATION.md): 21 against 35 ms on an RTX 3070 Ti Laptop, 113 against 145 ms on a Radeon 680M.
 
 One matcher per thread (it owns a command queue, kernels and buffers).
 """
@@ -1503,10 +1504,10 @@ class GpuTuning:
     # with two (288 / 304 / 336 / 400 / 512 disparities), and at 496 one row is slower (46.0 against 45.3 ms).
     lines_h_wide: int = 1
     dpt: int = 16  # disparities per work-item (8 or 16; the disparity count must be a multiple)
-    # The kernels of the two aggregation passes: "team" (the default) or "packed" (module docstring, "Packed kernels");
+    # The kernels of the two aggregation passes: "packed" (the default) or "team" (module docstring, "Packed kernels");
     # the same output bit for bit, in any mix. The packed ones do not use lines_v / lines_h / lines_h_wide.
-    vertical: str = "team"
-    horizontal: str = "team"
+    vertical: str = "packed"
+    horizontal: str = "packed"
     packed_cols: int = 2  # packed vertical: neighbouring columns per work-item (1, 2 or 4)
     packed_lines_v: int = 0  # packed vertical: work-items across the columns per group (0: packed_lines chooses)
     packed_lines_h: int = 0  # packed horizontal: rows per group (0: packed_lines chooses)

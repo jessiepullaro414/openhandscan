@@ -29,6 +29,7 @@ from ohs.vision import depth_gpu
 from ohs.vision.depth_gpu import GpuStereoMatcher, GpuTuning
 
 OWNER_F, OWNER_B = 1095.11, 59.839  # rectified at 1280x800, from the owner's calibration.json (2026-12-14)
+TEAM = dict(vertical="team", horizontal="team")  # the kernels whose groups these tests are about, not the default
 
 
 def test_owner_range_is_304_disparities():
@@ -106,7 +107,7 @@ def test_owner_range_sets_up_on_a_256_work_item_gpu():
     """The fault: 'the GPU allows 256 work-items per group, the matcher needs 304'."""
     dev = _fake_device(256)
     K = np.array([[OWNER_F, 0, 639.5], [0, OWNER_F, 399.5], [0, 0, 1.0]])
-    m = GpuStereoMatcher(dev, K, OWNER_B, DepthParams(), 136, 304)
+    m = GpuStereoMatcher(dev, K, OWNER_B, DepthParams(), 136, 304, tuning=GpuTuning(**TEAM))
     m._setup(800, 1280)
     opts = dev.builds[-1]
     assert (_opt(opts, "ND"), _opt(opts, "NV"), _opt(opts, "NHR")) == (304, 13, 1)  # one row: a team over 16
@@ -120,7 +121,7 @@ def test_default_ranges_keep_todays_options():
     for f, (w, h) in ((720.0, (1280, 800)), (360.0, (640, 400))):
         dev = _fake_device(256)
         mind, nd = disparity_range(f, tvd.B, 150.0, 450.0)
-        m = GpuStereoMatcher(dev, np.diag([f, f, 1.0]), tvd.B, DepthParams(), mind, nd)
+        m = GpuStereoMatcher(dev, np.diag([f, f, 1.0]), tvd.B, DepthParams(), mind, nd, tuning=GpuTuning(**TEAM))
         m._setup(h, w)
         assert len(dev.builds) == 1
         opts = dev.builds[0]
@@ -132,7 +133,8 @@ def test_a_kernel_limit_below_the_device_limit_takes_fewer_lines():
     """A kernel that allows fewer work-items than the device (e.g. for its registers) is rebuilt once
     with fewer lines; the other kernel keeps its size."""
     dev = _fake_device(1024, {"sgm_vertical": 256})
-    m = GpuStereoMatcher(dev, np.diag([OWNER_F, OWNER_F, 1.0]), OWNER_B, DepthParams(), 136, 304)
+    m = GpuStereoMatcher(dev, np.diag([OWNER_F, OWNER_F, 1.0]), OWNER_B, DepthParams(), 136, 304,
+                         tuning=GpuTuning(**TEAM))
     m._setup(800, 1280)
     assert [(_opt(o, "NV"), _opt(o, "NHR")) for o in dev.builds] == [(16, 1), (13, 1)]
 
@@ -141,21 +143,23 @@ def test_a_kernel_limit_below_the_device_limit_takes_fewer_lines():
 def test_a_wide_range_takes_one_row_per_group_in_the_horizontal_kernel(nd, rows):
     """More than 256 disparities (a team over 16 work-items): one row per group, faster on the Radeon 680M
     (GpuTuning.lines_h_wide); up to 256 today's two. The tuning can ask for two again."""
-    def built(tuning=None):
+    def built(**tuning):
         dev = _fake_device(1024)
-        m = GpuStereoMatcher(dev, np.diag([OWNER_F, OWNER_F, 1.0]), OWNER_B, DepthParams(), 100, nd, tuning=tuning)
+        m = GpuStereoMatcher(dev, np.diag([OWNER_F, OWNER_F, 1.0]), OWNER_B, DepthParams(), 100, nd,
+                             tuning=GpuTuning(**TEAM, **tuning))
         m._setup(800, 1280)
         return _opt(dev.builds[-1], "NHR"), _local_sizes(m)["sgm_horizontal"]
 
     assert built() == (rows, (nd // 16, rows))
-    assert built(GpuTuning(lines_h_wide=2)) == (2, (nd // 16, 2))
-    assert built(GpuTuning(lines_h=1)) == (1, (nd // 16, 1))
+    assert built(lines_h_wide=2) == (2, (nd // 16, 2))
+    assert built(lines_h=1) == (1, (nd // 16, 1))
 
 
 def test_a_gpu_below_256_work_items_still_goes_to_the_cpu():
     """The 16 x 16 kernels (census, filters) need 256 work-items per group: as before, no GPU matcher."""
     dev = _fake_device(128)
-    m = GpuStereoMatcher(dev, np.diag([OWNER_F, OWNER_F, 1.0]), OWNER_B, DepthParams(), 136, 304)
+    m = GpuStereoMatcher(dev, np.diag([OWNER_F, OWNER_F, 1.0]), OWNER_B, DepthParams(), 136, 304,
+                         tuning=GpuTuning(**TEAM))
     with pytest.raises(RuntimeError, match="work-items per group"):
         m._setup(800, 1280)
 
@@ -184,7 +188,7 @@ def test_fewer_lines_per_group_give_the_same_disparity(gpu, scale):
     del ref
     # one line per group (a team of 13 or 7 in a wavefront of 32-64) wastes most lanes: only at the small size
     for lv, lh in ((5, 1), (13, 2)) + (((1, 1),) if scale == 0.5 else ()):
-        m = GpuStereoMatcher(gpu, K, tvd.B, p, mind, nd, tuning=GpuTuning(lines_v=lv, lines_h=lh))
+        m = GpuStereoMatcher(gpu, K, tvd.B, p, mind, nd, tuning=GpuTuning(**TEAM, lines_v=lv, lines_h=lh))
         d, s = m.disparity_sigma(left, right)
         assert _local_sizes(m)["sgm_vertical"] == (nd // 16, lv) and _local_sizes(m)["sgm_horizontal"] == (nd // 16, lh)
         assert np.array_equal(d, want_d, equal_nan=True) and np.array_equal(s, want_s, equal_nan=True), (lv, lh)

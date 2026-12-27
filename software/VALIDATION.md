@@ -13744,13 +13744,27 @@ So 4 and 6 % of the whole job in the fair pairs. The Scan 3 pair had other progr
 Most of the wait moved: on Scan 3 the call that begins a depth went from 391 to 7 s, but the upload in `GpuTsdfVolume.integrate`, which waits for its copy, from 6 to 270 s: the card is still matching the next frame then. The mini PC gives no times at
 present: its processor runs at a quarter of its clock, idle too.
 
-## Packed kernels for the depth's path costs (an option, off, 2026-12-27)
+## Packed kernels for the depth's path costs (the default since 2026-12-27)
 
 `GpuTuning(vertical="packed", horizontal="packed")` makes the same path costs with fuller work-groups and fewer instructions (module docstring of `ohs/vision/depth_gpu.py`). Where the built kernels do not fit a device the matcher takes today's.
 
 On the Radeon 680M, full size, 304 disparities, time on the card (four runs of the comparison on 2026-12-26, this program text): the matcher 90 to 93 ms with today's kernels, 71 to 75 ms with the packed ones. Over 2,700 outputs compared
 byte for byte with today's, real and made-up pairs, none different. At half size the driver's clock gave the packed vertical kernel 0.01 ms, which cannot be right, so there is no figure for half size. Packing the rows helps most; other group
-shapes were slower. On the NVIDIA card it is not measured yet, so the default is unchanged.
+shapes were slower.
+
+Whole calls (`depth_sigma`, pictures in, maps out, made-up pairs, six timed per mix, taking turns), middle time in ms; every output the same bytes:
+
+| card, size, disparities | team / team | vertical packed | horizontal packed | both packed |
+|---|---|---|---|---|
+| RTX 3070 Ti Laptop, 1280x800, 304 | 34.8 | 30.0 | 25.9 | 21.1 |
+| RTX 3070 Ti Laptop, 640x400, 160 | 9.3 | 7.8 | 6.4 | 5.1 |
+| Radeon 680M, 1280x800, 304 (processor at a quarter of its clock) | 145.0 | 131.8 | 112.0 | 114.6 |
+| Radeon 680M, 640x400, 160 (the same) | 26.6 | 23.9 | 22.0 | 20.9 |
+
+Faster on both cards with the same output, so both are packed by default. What it saves in Make mesh and live is not measured yet.
+
+**Tried and left out: the tracking volume's upload without waiting.** The 270 s that moved to `GpuTsdfVolume.integrate` (section above) were taken out of that call the same way. On the laptop, 3,000 pictures, in turns: whole job 246 and 243 s
+without, 244 and 242 s with, the files the same; the wait went to the next call that needs the card (the mesh model's upload). While the next frame is being matched, taking one wait out only moves it.
 
 ## What the metrics mean
 

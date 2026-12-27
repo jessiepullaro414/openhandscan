@@ -20,7 +20,7 @@ from ohs import compute
 from ohs.vision import depth_gpu
 from ohs.vision.depth import DepthParams, disparity_range
 from ohs.vision.depth_gpu import LOCAL_SPARE, GpuStereoMatcher, GpuTuning, packed_lines, packed_local_bytes
-from test_vision_depth_gpu_groups import OWNER_B, OWNER_F, _fake_device, _local_sizes, _opt
+from test_vision_depth_gpu_groups import OWNER_B, OWNER_F, TEAM, _fake_device, _local_sizes, _opt
 
 BIG, CMAX = 0x3FFF, 124
 PACKED = dict(vertical="packed", horizontal="packed")
@@ -215,8 +215,15 @@ def _setup(tuning=None, limit=256, local_mem=32768, vendor="Advanced Micro Devic
     return m, dev
 
 
-def test_the_default_is_todays_program():
+def test_the_default_is_packed():
     m, dev = _setup()
+    packed, dev_p = _setup(GpuTuning(**PACKED))
+    assert m._packed == packed._packed == (10, 5) and dev.sources == dev_p.sources != [depth_gpu._SOURCE]
+    assert dev.builds == dev_p.builds
+
+
+def test_team_is_the_program_without_the_packed_kernels():
+    m, dev = _setup(GpuTuning(**TEAM))
     assert dev.sources == [depth_gpu._SOURCE]
     assert not any(o.startswith(("-DPACKED", "-DVC", "-DVQ", "-DHR", "-DPSAT")) for o in dev.builds[0])
     assert _local_sizes(m)["sgm_vertical"] == (19, 13)
@@ -300,7 +307,7 @@ def test_a_built_packed_program_that_does_not_fit_leaves_todays(why, caplog):
     """The kernel's own limits are known only after the build. The matcher then takes the team kernels, exactly as if
     they had been chosen, and says so once; it does not raise (its caller would go on on the processor)."""
     fault, builds = REFUSED[why]
-    today = _owner_matcher(_refusing_device())
+    today = _owner_matcher(_refusing_device(), GpuTuning(**TEAM))
     today._setup(800, 1280)
     dev = _refusing_device(**fault)
     m = _owner_matcher(dev, GpuTuning(**PACKED))
@@ -318,7 +325,7 @@ def test_a_built_packed_program_that_does_not_fit_leaves_todays(why, caplog):
 @pytest.mark.parametrize("one", ["vertical", "horizontal"])
 def test_one_packed_kernel_that_does_not_fit_leaves_todays(one):
     dev = _refusing_device(limits={("packed", None, "sgm_" + one, "local"): 40000})
-    m = _owner_matcher(dev, GpuTuning(**{one: "packed"}))
+    m = _owner_matcher(dev, GpuTuning(**dict(TEAM, **{one: "packed"})))
     m._setup(800, 1280)
     assert dev.sources == ["packed", "team"] and m._packed == (0, 0)
 
@@ -332,17 +339,17 @@ def test_a_packed_kernel_that_allows_fewer_work_items_stays_packed_with_fewer_li
     assert [(_opt(o, "VC"), _opt(o, "HR")) for o in dev.builds] == [(10, 5), (5, 5)]
 
 
-@pytest.mark.parametrize("tuning", [None, GpuTuning(**PACKED)])
+@pytest.mark.parametrize("tuning", [TEAM, PACKED])
 @pytest.mark.parametrize("limits, no_build, match", [
     ({}, ("team", "packed"), r"BUILD_PROGRAM_FAILURE \(team\)"),
     ({(k, None, "census", "group"): 128 for k in ("team", "packed")}, (), "kernel census allows 128 work-items")])
 def test_team_kernels_that_fail_raise_as_before(tuning, limits, no_build, match):
     """With and without packed kernels before them: the caller then goes on on the processor."""
     dev = _refusing_device(limits, no_build)
-    m = _owner_matcher(dev, tuning)
+    m = _owner_matcher(dev, GpuTuning(**tuning))
     with pytest.raises(RuntimeError, match=match):
         m._setup(800, 1280)
-    assert dev.sources == (["packed"] if tuning else []) + ["team"]
+    assert dev.sources == (["packed"] if tuning == PACKED else []) + ["team"]
 
 
 @pytest.mark.parametrize("bad", [dict(vertical="fast"), dict(horizontal=""), dict(packed_cols=3), dict(packed_lines_v=-1)])
@@ -369,13 +376,15 @@ def test_packed_equals_team_on_the_gpu(gpu, f, dmin, nd):
         dmin, nd = disparity_range(f, tvd.B, 150.0, 450.0)
     pairs = [(left, right), tuple(np.random.default_rng(6).integers(0, 256, (2, *left.shape), dtype=np.uint8)),
              (np.full_like(left, 77),) * 2]
-    team = GpuStereoMatcher(gpu, K, tvd.B, DepthParams(), dmin, nd)
+    team = GpuStereoMatcher(gpu, K, tvd.B, DepthParams(), dmin, nd, tuning=GpuTuning(**TEAM))
+    assert team._packed == (0, 0)
     want = [team._run(*p, None, None, "disp", "sig", "depth", "sigz") for p in pairs]
     for t in (dict(PACKED), dict(PACKED, packed_sat=True, packed_cols=1), dict(PACKED, packed_sat=False, packed_cols=4),
-              dict(PACKED, packed_lines_v=3, packed_lines_h=1), dict(vertical="packed"), dict(horizontal="packed")):
+              dict(PACKED, packed_lines_v=3, packed_lines_h=1), dict(TEAM, vertical="packed"),
+              dict(TEAM, horizontal="packed")):
         m = GpuStereoMatcher(gpu, K, tvd.B, DepthParams(), dmin, nd, tuning=GpuTuning(**t))
         for p, w in zip(pairs, want):
             for a, b in zip(m._run(*p, None, None, "disp", "sig", "depth", "sigz"), w):
                 assert np.array_equal(a, b, equal_nan=True), t
-        assert (m._packed[0] > 0) == ("vertical" in t) and (m._packed[1] > 0) == ("horizontal" in t)
+        assert (m._packed[0] > 0) == (t["vertical"] == "packed") and (m._packed[1] > 0) == (t["horizontal"] == "packed")
         del m
