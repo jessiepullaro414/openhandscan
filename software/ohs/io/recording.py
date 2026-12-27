@@ -542,7 +542,8 @@ class RecordingReader:
     def __iter__(self) -> Iterator[StereoFrame]:
         return self.iter_frames()
 
-    def iter_ahead(self, positions: Iterable[int], ahead: int = 2) -> Iterator[StereoFrame]:
+    def iter_ahead(self, positions: Iterable[int], ahead: int = 2,
+                   begin: Callable[[int, StereoFrame], None] | None = None) -> Iterator[StereoFrame]:
         """The frames at ``positions``, in that order, read up to ``ahead`` frames before they are
         asked for.
 
@@ -551,11 +552,22 @@ class RecordingReader:
         ``ahead + 2`` frames are in memory at a time. An error while reading is raised here, at
         the frame it belongs to, after the frames before it. Close the iterator (or use it up)
         to end the thread; ``ahead <= 0`` reads in the caller's thread, like :meth:`frame`.
+
+        ``begin(i, frame)`` (optional) is called once with each frame when it was read, in the thread
+        that read it and before the frame is handed out: work on the frame that can start early. An
+        error in it is raised like a reading error.
         """
         positions = [int(i) for i in positions]
+
+        def frame_at(i: int) -> StereoFrame:
+            frame = self.frame(i)
+            if begin is not None:
+                begin(i, frame)
+            return frame
+
         if ahead <= 0 or len(positions) < 2:
             for i in positions:
-                yield self.frame(i)
+                yield frame_at(i)
             return
         box: queue.Queue = queue.Queue(maxsize=int(ahead))
         stop = threading.Event()
@@ -563,7 +575,7 @@ class RecordingReader:
         def read() -> None:
             for i in positions:
                 try:
-                    item: tuple = (self.frame(i), None)
+                    item: tuple = (frame_at(i), None)
                 except Exception as e:  # noqa: BLE001  (handed to the caller, raised there)
                     item = (None, e)
                 while not stop.is_set():

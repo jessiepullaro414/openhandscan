@@ -148,14 +148,15 @@ import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 import numpy as np
 
 from ohs.app import dot_pass
 from ohs.app.in_turn import DOT_KINDS, GAP_FACTOR, LaserFrames
-from ohs.app.pipeline import FrameResult, FramePipeline, PipelineParams
+from ohs.app.pipeline import FrameResult, FramePipeline, PipelineParams, _frame_digest, digest_once
 from ohs.calib.scan_health import HEALTH_VERSION, ScanHealth
 from ohs.geometry import integrate_gyro, invert_se3, pose_error
 from ohs.io.recording import FRAME_KINDS, RecordingReader, effective_frame_step, recorded_frame_rate
@@ -250,6 +251,10 @@ DEPTH_CACHE_QUEUE = 8
 #: how long the end of a pass waits for the writer (flush, close): a write stuck longer (a network drive, a file held
 #: by a virus scanner) is left to its daemon thread; what it did not write is simply matched again
 DEPTH_CACHE_WAIT_S = 15.0
+#: frames read ahead for ``get`` that may wait at most (DepthCache.prefetch; a full-size depth and sigma: 8 MB), and the
+#: helper threads that read and decode them
+DEPTH_CACHE_AHEAD = 6
+DEPTH_CACHE_READERS = 2
 #: the near checks kept beside the depth (DepthCache.put_near): the file's name and the version of what it holds
 _DC_NEAR = "near.json"
 _DC_NEAR_VERSION = 1
@@ -266,7 +271,8 @@ class DepthCache:
     never fails for it. :meth:`flush` waits for the writer, :meth:`close` ends it (the files stay for the next pass),
     :meth:`remove` ends it and deletes the folder; the waits are bounded (``DEPTH_CACHE_WAIT_S``). Beside the depth it
     keeps each frame's near check (:meth:`put_near`, ``near.json``), which a later pass would else make again from the
-    same pictures. The constructor
+    same pictures. :meth:`prefetch` has a frame's file read and decoded by a helper thread (``ohs-depth-ahead``) before
+    ``get`` asks for it. The constructor
     raises OSError when the folder cannot be made (process_recording then runs without the cache)."""
 
     def __init__(self, folder: str | Path, reserve_bytes: int = DEPTH_CACHE_RESERVE_BYTES) -> None:
@@ -283,6 +289,8 @@ class DepthCache:
         self._lock = threading.Lock()
         self._waiting: dict[str, tuple] = {}  # key -> (index, depth, sigma, profile) not written yet
         self._thread: Any = None
+        self._ahead: dict[int, Any] = {}  # frame index -> what a helper reads for it (prefetch), in the order asked for
+        self._readers: Any = None  # the helpers, made at the first prefetch
         self._closing = False
         self._threading = threading
         self._n = Counter()
@@ -311,6 +319,11 @@ class DepthCache:
             return w[1].copy(), None if w[2] is None else w[2].copy(), w[3]
         p = self._path(key, index)
         t0 = time.perf_counter()
+        got = self._take_ahead(key, int(index))
+        if got is not None:
+            self._read_s += time.perf_counter() - t0
+            self._n["hits"] += 1
+            return got
         try:
             raw = p.read_bytes()
         except OSError:
@@ -330,6 +343,70 @@ class DepthCache:
         self._read_s += time.perf_counter() - t0
         self._n["hits"] += 1
         return got
+
+    def prefetch(self, index: int, keys: Iterable[str] | Callable[[], Iterable[str]]) -> None:
+        """Have the depth of frame ``index`` read and decoded by a helper thread, for the :meth:`get` to come: the file
+        kept under the first of ``keys`` that has one (a function: the helper calls it). It never waits. The frames are
+        asked for in the order of the later ``get`` calls. Only a sound file under the very key is used: whatever else
+        the helper meets (no file yet, a damaged one, another key) is left to ``get``, which then does all it does
+        alone. At most :data:`DEPTH_CACHE_AHEAD` frames wait: beyond, the oldest is dropped."""
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        index = int(index)
+        with self._lock:
+            if index in self._ahead:
+                return
+            if self._readers is None:
+                self._readers = ThreadPoolExecutor(DEPTH_CACHE_READERS, thread_name_prefix="ohs-depth-ahead")
+            while len(self._ahead) >= DEPTH_CACHE_AHEAD:
+                self._ahead.pop(next(iter(self._ahead))).cancel()
+            self._ahead[index] = self._readers.submit(self._read_ahead, index, keys)
+
+    def _read_ahead(self, index: int, keys: Any) -> tuple[str, tuple] | None:
+        """In a helper thread: ``(key, what get gives)`` of the first key with a file, None when that cannot be had."""
+        try:
+            for key in keys() if callable(keys) else keys:
+                try:
+                    raw = self._path(key, index).read_bytes()
+                except OSError:
+                    continue
+                return key, self._decode(raw, key)
+        except Exception as e:  # noqa: BLE001 - get reads the file itself, and says what is wrong with it
+            log.debug("a kept depth could not be read ahead (%s)", e)
+        return None
+
+    def _take_ahead(self, key: str, index: int) -> tuple | None:
+        """What a helper read for the frame, when it was kept under ``key``; None: ``get`` reads it. A helper still at
+        it is waited for (its file is closed after), one that has not begun is not. The frames before it, which the
+        pass did not ask for, are dropped."""
+        with self._lock:
+            if index not in self._ahead:
+                return None
+            while True:
+                i = next(iter(self._ahead))
+                job = self._ahead.pop(i)
+                begun = not job.cancel()
+                if i == index:
+                    break
+        got = job.result() if begun else None
+        return got[1] if got is not None and got[0] == key else None
+
+    def _end_readers(self, timeout: float) -> bool:
+        """Drop what was read ahead and end the helpers, waiting at most ``timeout`` s for a file one is reading."""
+        with self._lock:
+            pool, self._readers = self._readers, None
+            self._ahead.clear()
+        if pool is None:
+            return True
+        end = self._threading.Thread(target=partial(pool.shutdown, wait=True, cancel_futures=True),
+                                     name="ohs-depth-ahead-end", daemon=True)
+        end.start()
+        end.join(max(timeout, 0.0))
+        if end.is_alive():
+            log.warning("the depth cache's helpers did not end within %.0f s (a read is stuck): they are left to finish "
+                        "on their own", timeout)
+            return False
+        return True
 
     def put(self, key: str, index: int, depth: np.ndarray, sigma: np.ndarray | None, profile: str | None) -> None:
         """Keep a frame's depth (never waits: with the writer's queue full it is not kept)."""
@@ -403,17 +480,18 @@ class DepthCache:
 
     def close(self, timeout: float = DEPTH_CACHE_WAIT_S) -> bool:
         """End the writer thread after what it has, waiting at most ``timeout`` s (a stuck write is left to its daemon
-        thread, logged); the files stay. False: the writer did not end in time."""
+        thread, logged), and the helpers of :meth:`prefetch`; the files stay. False: not all of them ended in time."""
         import queue  # noqa: PLC0415
 
+        t_end = time.monotonic() + timeout
         self._write_near()
+        readers = self._end_readers(timeout)
         th, self._thread = self._thread, None
         if th is None:
-            return True
+            return readers
         self._closing = True
-        t_end = time.monotonic() + timeout
         try:
-            self._q.put(None, timeout=max(timeout, 0.0))
+            self._q.put(None, timeout=max(t_end - time.monotonic(), 0.0))
         except queue.Full:
             pass
         th.join(max(t_end - time.monotonic(), 0.0))
@@ -421,7 +499,7 @@ class DepthCache:
             log.warning("the depth cache's writer did not end within %.0f s (a write is stuck): it is left to finish "
                         "on its own", timeout)
             return False
-        return True
+        return readers
 
     def remove(self, timeout: float = DEPTH_CACHE_WAIT_S) -> None:
         """End the writer and delete the folder."""
@@ -1359,13 +1437,30 @@ def process_recording(
             i = int(idx_rec[q])
             laser_frames.known_frame(i, float(t_rec[q]), dot_pos.points.get(i, {}))
 
-    frames = reader.iter_ahead(order, READ_AHEAD_FRAMES)  # a thread reads the next frames meanwhile
     t_cut = reader.times() if cuts else None  # the near switch forgets its memory across a cut (pipeline "Near depth")
     t_prev_frame: float | None = None
     # The next frame's depth begun while this one is tracked (ProcessParams.depth_ahead). Only in a tracked pass, and
     # never across a frame the loop treats specially (laser-only frames, cuts, a forgotten near switch): there the
     # next frame is made in its own turn.
     ahead_on = bool(p.depth_ahead) and os.environ.get("OHS_MESH_AHEAD") != "0" and poses is None and not cuts
+
+    def begin(pos: int, frame: Any) -> None:
+        """In the reader's thread, for the depth kept between passes: a frame's pictures are digested before its turn
+        and, in a pass that looks each frame up (not one that begins each depth ahead), its kept depth is read."""
+        if pos in laser_set and not dots:  # no depth is made of it
+            return
+        try:
+            digest_once(frame)
+            if ahead_on:
+                _frame_digest(frame)
+            else:
+                dcache.prefetch(int(frame.index), partial(pipe.kept_depth_keys, frame))
+        except Exception as e:  # noqa: BLE001 - done in the frame's own turn, which fails then if it must
+            log.debug("a frame's depth could not be looked up ahead (%s)", e)
+
+    # a thread reads the next frames meanwhile
+    frames = reader.iter_ahead(order, READ_AHEAD_FRAMES,
+                               begin=begin if dcache is not None and pipe.depth_estimator is not None else None)
     peeked: list = []
     pairs = zip(order, frames)
 
@@ -1780,7 +1875,7 @@ def process_recording(
         if health is not None:
             health.close()
         pipe.close()
-        if dcache is not None:  # the writer ends (a bounded wait); its files stay for the run's next pass
+        if dcache is not None:  # writer and helpers end (a bounded wait); the files stay for the run's next pass
             dcache.close()
     fr = report["frames"]
     log.info("processed %d frames (%d tracked, %.0f %%) in %.1f s -> %s", fr["processed"], fr["tracked"],

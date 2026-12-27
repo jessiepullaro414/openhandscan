@@ -13790,8 +13790,36 @@ laptop) and the tracking filter's (0.11 to 0.13 s). Replaying the first 12 s of 
 With the cache filled the longest gap was 117 ms and nothing was lost.
 
 `FramePipeline.warm_up` now builds both, and the near search's program, before the session says it is ready, so before the first recorded picture. A card that cannot be made ready does not stop the scan: the first picture finds out, as before. **Checked:**
-the first pictures (the near search's included) build no program (graphics card); poses and depths the same with and without; the order in the session (fails on the code before). **Not checked yet:** the replay with an empty cache.
-`tests/test_server_live.py` fails on the mini PC with and without this change (time limits; its processor runs at a quarter of its clock).
+the first pictures (the near search's included) build no program (graphics card); poses and depths the same with and without; the order in the session (fails on the code before).
+
+Replayed on the laptop with an empty cache (first 12 s of Scan 3, the two versions in turns):
+
+| version, `depth_ahead` | starting the session, ms | longest first gap, ms | pictures lost at the start | programs built after "ready" |
+|---|---|---|---|---|
+| 007c818, off | 3571, 3501, 3122, 3530 | 1050, 1067, 1067, 1067 | 3, 2, 3, 5 | 2 each |
+| with the warm-up, off | 7587, 5340, 4689, 4706 | 50, 50, 50, 50 | 0, 0, 0, 0 | 0 |
+| 007c818, on | 3504, 3512 | 1050, 1050 | 3, 6 | 2 each |
+| with the warm-up, on | 5313, 5343 | 50, 33 | 0, 0 | 0 |
+
+So the wait moves to before the scan, once after an update (the 7.6 s start is not explained). With a filled cache starting takes the same (2.8 to 3.2 s, two runs each). One of those two starts of 007c818 built the near search's
+program 0.42 s into the scan and stood still for 933 ms: the stall could also come in a later scan, at the first near picture. The loss to the end did not come back with either version, so its cure was not seen. Not tried with the real scanner.
+`tests/test_server_live.py` passes on the laptop (6 in 35 s); on the mini PC it fails with and without this change (time limits; its processor runs at a quarter of its clock).
+
+## The kept depth read ahead, the pictures digested once (2026-12-27)
+
+In a Make mesh pass that uses the depth kept by the pass before, the main thread digested each frame's pictures (up to three times), then read, checked and unpacked its depth file. Now the digest is made once a frame, in the
+thread that reads the pictures, and two helper threads read and unpack the next frames' depth (at most six wait). A missing or damaged file, or one of other settings, is handled as before.
+
+Mini PC, processor path, 30 frames of 1280x800 at given poses with all depth kept, five pairs in turns, medians, after / before:
+
+| | both lights in every frame | frames in turn |
+|---|---|---|
+| main thread in the digest | 0.016 | 0.025 |
+| main thread waiting for kept depth | 0.047 | 0.046 |
+| the frame loop | 0.81 | 0.87 |
+
+Mesh, laser points and csv files are the same bytes in all 22 runs. This PC's processor runs at a quarter of its clock, so only the ratios mean something, and they are for this pass, not for a whole Make mesh.
+**Not measured yet:** a whole Make mesh, the graphics card, the laptop.
 
 ## What the metrics mean
 

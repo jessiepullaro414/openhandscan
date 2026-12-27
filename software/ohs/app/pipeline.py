@@ -311,7 +311,8 @@ matcher's settings, backend and device, sigma or not, the rectification and the 
 is not matched again: the kept depth, sigma and sigma profile are used as the matcher's own (the
 matcher's device buffer is then not offered to the tracking filter). A tracked frame's depth that was
 matched is handed to the cache (its writer thread keeps it), unless the matcher's settings changed
-while it ran (a fallback to the processor).
+while it ran (a fallback to the processor). The digest of a frame's pictures is made once when the frame
+was given to :func:`digest_once` (``process_recording`` does, in the thread that reads the frames).
 
 A re-lock on probation (``PipelineParams.relock_probation``; 2026-12-18; Make mesh only: ``process_recording`` turns
 the default None on for a tracked markerless scan, every other pipeline, the live one too, keeps it off). A re-lock
@@ -342,6 +343,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
@@ -604,14 +606,56 @@ def with_raw_depth(filtered: np.ndarray, raw: np.ndarray) -> np.ndarray:
 DEPTH_KEY_VERSION = 1
 
 
-def _frame_digest(frame: Any) -> bytes:
-    """The frame's raw pictures, digested: a kept depth is never used for other pictures under the same index."""
+def _digest_pictures(left: np.ndarray, right: np.ndarray) -> bytes:
     h = hashlib.blake2b(digest_size=16)
-    for img in (frame.left, frame.right):
+    for img in (left, right):
         a = np.ascontiguousarray(img)
         h.update(repr((a.shape, a.dtype.str)).encode())
         h.update(memoryview(a).cast("B"))
     return h.digest()
+
+
+class _DigestOnce:
+    """The digest of one frame's raw pictures, made by the first thread that asks for it (another one asking meanwhile
+    waits for it). It holds for the very arrays it was made for, and only while they cannot be written."""
+
+    __slots__ = ("left", "right", "_lock", "_digest")
+
+    def __init__(self, left: np.ndarray, right: np.ndarray) -> None:
+        self.left, self.right = left, right
+        self._lock = threading.Lock()
+        self._digest: bytes | None = None
+
+    def holds(self, frame: Any) -> bool:
+        return (frame.left is self.left and frame.right is self.right
+                and not self.left.flags.writeable and not self.right.flags.writeable)
+
+    def get(self) -> bytes:
+        with self._lock:
+            if self._digest is None:
+                self._digest = _digest_pictures(self.left, self.right)
+            return self._digest
+
+
+def digest_once(frame: Any) -> None:
+    """Have the digest of ``frame``'s raw pictures (:func:`_frame_digest`) made once, by whichever thread asks first,
+    and kept with the frame. For the one who has just made the frame (nobody else writes its pictures): the two arrays
+    are made read-only, so that a digest never stands for other pixels (a write in place fails; other arrays put in
+    the frame, or a copy of it with others, are digested on their own). Arrays that show another array's memory are
+    left as they are and digested each time."""
+    left, right = frame.left, frame.right
+    if not (left.flags.owndata and right.flags.owndata):
+        return
+    left.flags.writeable = right.flags.writeable = False
+    frame._digest_once = _DigestOnce(left, right)
+
+
+def _frame_digest(frame: Any) -> bytes:
+    """The frame's raw pictures, digested: a kept depth is never used for other pictures under the same index."""
+    once = getattr(frame, "_digest_once", None)
+    if once is not None and once.holds(frame):
+        return once.get()
+    return _digest_pictures(frame.left, frame.right)
 
 
 def _cache_key(index: int, frame_digest: bytes, settings: bytes) -> str:
@@ -1322,6 +1366,15 @@ class FramePipeline:
             what["near"] = ["wide", self.near.cut, self.near.z_min, NEAR_VERSION]
         what = json.dumps(what, sort_keys=True, default=str)
         return self._calib_digest + hashlib.blake2b(what.encode(), digest_size=16).digest()
+
+    def kept_depth_keys(self, frame: Any) -> list[str]:
+        """The keys ``frame``'s depth may be looked up under in :attr:`depth_cache` with the settings as they are now
+        (module docstring, "Depth kept between passes"): the ordinary matcher's, and the near search's when there is
+        one (which of the two a frame needs is known only in its turn). May be called from another thread while a
+        frame is processed: a setting that changes meanwhile only gives a key that is not asked for."""
+        digest = _frame_digest(frame)
+        wide = (False,) if self.near is None or self._wide_why is not None else (False, True)
+        return [_cache_key(int(frame.index), digest, self._depth_settings_digest(wide=w)) for w in wide]
 
     def _settle_filter(self) -> None:
         """Wait for a started tracking filter now (:meth:`tracking_input` then takes its map as it is): before the
