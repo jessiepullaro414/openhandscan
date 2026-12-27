@@ -1239,6 +1239,25 @@ class FramePipeline:
                 self.gpu_fallbacks.setdefault("track_filter", str(exc))
         return tracking_depth(depth, self.track_filter_px, work_size=self.track_size)
 
+    def warm_up(self) -> None:
+        """Make ready what the first frame needs on the graphics card, so that a live scan does not stand still at its
+        start: the matcher and the tracking filter build their programs (about 1 s where the driver has not kept them,
+        as after an update; the camera moves on meanwhile and the scan could lose its place). The near search's
+        program is built too, without its memory: its matcher is made at the first near frame. Changes no result."""
+        est = self.depth_estimator
+        if est is None:
+            return
+        w, h = self.image_size
+        est.warm_up(w, h)
+        if self._track_filter_gpu is None and self.dual_model and self.params.mode == "markerless":
+            self._track_filter_gpu = self._make_track_filter_gpu((h, w))
+        if self.near is not None and est.backend == "gpu":
+            twin = DepthEstimator(self.K, self.baseline, self._wide_params())
+            try:
+                twin.warm_up(w, h, buffers=False)
+            finally:
+                twin.close()
+
     def _start_tracking_input(self, depth: np.ndarray) -> None:
         """Start the GPU tracking filter of ``depth``, the map the depth estimator just returned,
         without waiting for it: :meth:`tracking_input` of the same array then only collects it, and

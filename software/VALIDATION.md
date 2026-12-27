@@ -13761,10 +13761,37 @@ Whole calls (`depth_sigma`, pictures in, maps out, made-up pairs, six timed per 
 | Radeon 680M, 1280x800, 304 (processor at a quarter of its clock) | 145.0 | 131.8 | 112.0 | 114.6 |
 | Radeon 680M, 640x400, 160 (the same) | 26.6 | 23.9 | 22.0 | 20.9 |
 
-Faster on both cards with the same output, so both are packed by default. What it saves in Make mesh and live is not measured yet.
+Faster on both cards with the same output, so both are packed by default.
+
+What it saves on the laptop (2026-12-27, the PC quiet, `mesh.ply`, `laser_points.ply` and `trajectory.csv` byte for byte the same in every run):
+
+| Make mesh | team | packed |
+|---|---|---|
+| 3,000 pictures, in the order team, packed, packed, team: whole job | 255, 243 s | 228, 222 s |
+| the same: track | 130.7, 119.0 s | 102.3, 99.3 s |
+| 161108, 5,869 pictures, one run each, joint laser fit used: whole job / track | 425 / 228.0 s | 390 / 194.7 s |
+
+The first team run is slower than four others of that night (track 118.4 to 121.2 s), cause unknown; against the others track is 14 to 17 % shorter. With the two changes together 161108 went from 453 to 390 s.
+
+| live, first 60 s of Scan 3, recorded pace | followed pictures a second | late, middle / 95 % | lost |
+|---|---|---|---|
+| `[live] depth_ahead` off | 37.4, 37.9 | 32, 32 / 43, 42 ms | 0, 0 |
+| on | 49.9, 50.7 | 43, 43 / 57, 57 ms | 2, 0 |
+
+With the team kernels it was 35.7 off and 46.7, 43.8 on. The run that lost two pictures had one picture that took 1.1 s at its start; it could not be made to happen again and its cause is not known.
 
 **Tried and left out: the tracking volume's upload without waiting.** The 270 s that moved to `GpuTsdfVolume.integrate` (section above) were taken out of that call the same way. On the laptop, 3,000 pictures, in turns: whole job 246 and 243 s
 without, 244 and 242 s with, the files the same; the wait went to the next call that needs the card (the mesh model's upload). While the next frame is being matched, taking one wait out only moves it.
+
+## A live scan's first picture waited for the graphics card's programs (2026-12-27)
+
+With the driver's kernel cache empty (after an update that changes a kernel, probably after a new driver too) the first picture of a live scan stood still while two programs were built: the matcher's (0.8 to 0.93 s on the RTX 3070 Ti
+laptop) and the tracking filter's (0.11 to 0.13 s). Replaying the first 12 s of Scan 3 with an empty cache, 15 starts at five versions: a gap of 967 to 1100 ms every time, 2 to 7 pictures lost after it, and in 2 of the 15 the scan stayed lost to the end.
+With the cache filled the longest gap was 117 ms and nothing was lost.
+
+`FramePipeline.warm_up` now builds both, and the near search's program, before the session says it is ready, so before the first recorded picture. A card that cannot be made ready does not stop the scan: the first picture finds out, as before. **Checked:**
+the first pictures (the near search's included) build no program (graphics card); poses and depths the same with and without; the order in the session (fails on the code before). **Not checked yet:** the replay with an empty cache.
+`tests/test_server_live.py` fails on the mini PC with and without this change (time limits; its processor runs at a quarter of its clock).
 
 ## What the metrics mean
 

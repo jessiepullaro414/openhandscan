@@ -1743,10 +1743,18 @@ class GpuStereoMatcher:
                       self._packed[0], t.packed_cols, self._packed[1])
         self._check_limits()
 
-    def _setup(self, h: int, w: int) -> None:
-        if w < GPU_MIN_SIZE or h < GPU_MIN_SIZE:  # the filter halos assume images larger than themselves
-            raise ValueError(f"images of {w}x{h} are too small for the GPU matcher "
-                             f"(at least {GPU_MIN_SIZE}x{GPU_MIN_SIZE})")
+    def warm_up(self, w: int, h: int, buffers: bool = True) -> None:
+        """Make ready what the first ``w`` x ``h`` pair needs: the program (0.8 to 1 s where the driver has not kept it)
+        and, with ``buffers``, the device memory. Raises as that first pair would."""
+        if self._shape == (h, w):
+            return
+        if buffers:
+            self._setup(h, w)
+        else:
+            self._build_what_fits(h, w)
+
+    def _build_what_fits(self, h: int, w: int) -> None:
+        """:meth:`_build`, with the team kernels where the packed ones do not fit or do not build."""
         try:
             self._build(h, w)
         except Exception as exc:  # noqa: BLE001 - the driver's build error or a limit of the built kernels
@@ -1757,6 +1765,12 @@ class GpuStereoMatcher:
             log.debug("GPU matcher: the packed kernels: %s", exc)  # a build error with the compiler's whole log
             self.tuning = replace(self.tuning, vertical="team", horizontal="team")  # for the next image size too
             self._build(h, w)
+
+    def _setup(self, h: int, w: int) -> None:
+        if w < GPU_MIN_SIZE or h < GPU_MIN_SIZE:  # the filter halos assume images larger than themselves
+            raise ValueError(f"images of {w}x{h} are too small for the GPU matcher "
+                             f"(at least {GPU_MIN_SIZE}x{GPU_MIN_SIZE})")
+        self._build_what_fits(h, w)
         cl, t, p = self.cl, self.tuning, self.params
         ctx, mf = self.dev.ctx, cl.mem_flags
         n = w * h

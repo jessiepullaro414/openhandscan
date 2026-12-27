@@ -793,6 +793,9 @@ class ScanSession:
         safe_call("setting the distance gauge's near end", lambda: self._distance.set_near_end(pipe.near_end_mm))
         self._mesh_copyable = copyable(getattr(pipe, "markerless", None))
         self._enable_picture_start(pipe)
+        warm_up = getattr(pipe, "warm_up", None)
+        if warm_up is not None:  # before the first picture is taken: it would wait about 1 s for the card's programs
+            safe_call("making the graphics card ready", warm_up)
         self._ready.set()
         try:
             self._loop(pipe, tools)

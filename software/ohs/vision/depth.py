@@ -716,6 +716,17 @@ class DepthEstimator:
         if pool is not None:
             pool.shutdown(wait=True)
 
+    def warm_up(self, w: int, h: int, buffers: bool = True) -> None:
+        """Make ready what the first pair of ``w`` x ``h`` needs on the graphics card (``buffers`` False: its program
+        only, no memory). Nothing to do on the processor. A failure is left to that first pair, which meets it again
+        and goes on on the processor."""
+        if self._gpu is None:
+            return
+        try:
+            self._gpu.warm_up(w, h, buffers)
+        except Exception as e:  # noqa: BLE001
+            log.debug("the matcher could not be made ready ahead (%s)", e)
+
     def _settle(self) -> None:
         """Before any other use: a pending job is dropped (not from the worker thread running it)."""
         if self._job is not None and not getattr(self._local, "in_job", False):
