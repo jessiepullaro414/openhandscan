@@ -13819,7 +13819,19 @@ Mini PC, processor path, 30 frames of 1280x800 at given poses with all depth kep
 | the frame loop | 0.81 | 0.87 |
 
 Mesh, laser points and csv files are the same bytes in all 22 runs. This PC's processor runs at a quarter of its clock, so only the ratios mean something, and they are for this pass, not for a whole Make mesh.
-**Not measured yet:** a whole Make mesh, the graphics card, the laptop.
+
+A whole Make mesh on the laptop (RTX 3070 Ti, the PC quiet; mesh, laser points and trajectory the same bytes in every run):
+
+| | c30613e | 9f15e13 |
+|---|---|---|
+| 3,000 pictures, in the order old, new, new, old: whole job | 223, 220 s | 206, 204 s |
+| the same: track | 101.3, 96.2 s | 93.1, 93.2 s |
+| the same: straighten | 103.6, 103.7 s | 93.0, 92.8 s |
+| 161108, 5,869 pictures, one run each, joint laser fit used: whole job | 388 s | 353 s |
+| the same: track / straighten | 193.8 / 167.4 s | 175.5 / 148.9 s |
+
+So 7 to 9 % less; straighten is the sure part (a second, profiled run of 161108 had track at 188.0 s). Since e3ca6a5 (2026-12-26) 161108 went from 453 to 353 s and the 3,000 pictures from 254 to 205 s.
+In the profile the main thread hardly waits for the reader or the helpers any more; in straighten it waits for the thread that finds the laser lines (21.5 s of 152), in track the near check is the largest step on the processor (39 s of 188).
 
 ## What the metrics mean
 
