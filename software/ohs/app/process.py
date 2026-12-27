@@ -1462,6 +1462,7 @@ def process_recording(
     frames = reader.iter_ahead(order, READ_AHEAD_FRAMES,
                                begin=begin if dcache is not None and pipe.depth_estimator is not None else None)
     peeked: list = []
+    unread: list[Exception] = []  # why the frame asked for ahead could not be read: raised in that frame's turn
     pairs = zip(order, frames)
 
     def pairs_peek() -> Iterator:
@@ -1469,6 +1470,8 @@ def process_recording(
             if peeked:
                 yield peeked.pop(0)
                 continue
+            if unread:  # the reader has ended with it: without this the scan would just seem to end here
+                raise unread[0]
             try:
                 yield next(pairs)
             except StopIteration:
@@ -1476,9 +1479,14 @@ def process_recording(
 
     def next_frame() -> Any:
         if not peeked:
+            if unread:
+                return None
             try:
                 peeked.append(next(pairs))
             except StopIteration:
+                return None
+            except Exception as e:  # noqa: BLE001 - the frame before it is finished first
+                unread.append(e)
                 return None
         npos, nframe = peeked[0]
         if (npos in laser_set and not dots) or npos in after_gap:
