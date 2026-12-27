@@ -13848,7 +13848,14 @@ needs the frame before, is still decided in the frame's turn. Work not begun, fa
 | 4 | before | 883 | 600.1 | 244.9 | 27.1 |
 
 6 % less over the whole job. Mesh, laser points and trajectory of all three stages: the same bytes in all four runs. The gain in track is smaller than the time moved away from the main thread (near check 91 s, wait for the depth 94 s): the
-registration's `associate` took 103 s before and 240 s after. The likely reason is that the near verification (`NearDepth._agree`, many small calls) holds Python's lock in turns with it; not proven. **Not measured yet:** the laptop.
+registration's `associate` took 103 s before and 240 s after. Why is not known. **Not measured yet:** the laptop.
+
+**Tried after it, left out** (same scan, same PC, the same bytes in every run):
+- *Python's thread switch interval at 0.5 and 0.1 ms instead of 5:* 822 and 836 s against 842 and 842 s. No clear gain.
+- *The near verification (`NearDepth._agree`) as one compiled call without Python's lock:* alone 4.6 ms a picture instead of 15.7, and no switch decision differed on every third frame of 161108. The whole job hardly gains: 765 and 758 s against 775 and 771 s, in the order
+  old, new, new, old (1.5 %). `associate` stayed as slow beside it (229 s), so the verification's hold on the lock is not what slows it. Without a newly built module the NumPy form would be slower than today's (26 ms).
+
+These last four runs were sampled twice a second instead of a hundred times: the profiler itself takes about 8 % on this PC (842 to 773 s with the same code), so the tables above hold as comparisons, not as the time the app takes.
 
 ## What the metrics mean
 
