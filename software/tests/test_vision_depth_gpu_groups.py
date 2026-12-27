@@ -182,7 +182,7 @@ def test_fewer_lines_per_group_give_the_same_disparity(gpu, scale):
     left, right, z_true, d_true, K = tvd.make_pair(scale, inv_z, rng, vertical=True, horizontal=True)
     p = default_depth_params(effective_scale(w))
     mind, nd = disparity_range(float(K[0, 0]), tvd.B, p.min_depth_mm, p.max_depth_mm, p.disparity_margin)
-    ref = GpuStereoMatcher(gpu, K, tvd.B, p, mind, nd)
+    ref = GpuStereoMatcher(gpu, K, tvd.B, p, mind, nd, tuning=GpuTuning(**TEAM))
     want_d, want_s = ref.disparity_sigma(left, right)
     assert _local_sizes(ref)["sgm_vertical"] == (nd // 16, 16) and _local_sizes(ref)["sgm_horizontal"] == (nd // 16, 2)
     del ref
@@ -219,10 +219,15 @@ def test_owner_rig_runs_on_the_gpu_and_matches_the_cpu(gpu, monkeypatch, caplog)
     assert est.backend == "gpu" and est.gpu_failure is None, est.backend_note
     assert not any("continuing on the CPU" in r.getMessage() for r in caplog.records)
     limit = int(gpu.device.max_work_group_size)
-    nv = _local_sizes(est._gpu)["sgm_vertical"][1]
-    # a GPU can allow a built kernel fewer work-items than the device says (RTX 3070 Ti: 256 of 1024, 2026-12-16):
-    # then fewer lines are right, but never fewer than 256 work-items hold
-    assert min(16, min(limit, 256) // 19) <= nv <= min(16, limit // 19)
+    ls = _local_sizes(est._gpu)
+    for name, packed in zip(("sgm_vertical", "sgm_horizontal"), est._gpu._packed):
+        assert ls[name][0] * ls[name][1] <= limit
+        if packed:
+            assert ls[name] == (packed, 19)  # whole teams of 19
+    if not est._gpu._packed[0]:
+        # a GPU can allow a built kernel fewer work-items than the device says (RTX 3070 Ti: 256 of 1024, 2026-12-16):
+        # then fewer lines are right, but never fewer than 256 work-items hold
+        assert min(16, min(limit, 256) // 19) <= ls["sgm_vertical"][1] <= min(16, limit // 19)
     c = DepthEstimator(K, OWNER_B, DepthParams(**{**params.__dict__, "backend": "cpu"})).disparity(left, right)
     ov = tvd.overlap_mask(d_true)
     both = ov & np.isfinite(g) & np.isfinite(c)
