@@ -101,6 +101,7 @@ import cv2
 import numpy as np
 
 from ohs.compute import launches
+from ohs.compute.stage import HostStage
 from ohs.vision.depth import (GPU_MIN_SIZE, LK_EPS2, LK_MIN_TEXTURE, SIGMA_MODELS, SIGMA_UNREFINED_PX, DepthParams,
                               lk_window_n_eff)
 
@@ -1022,6 +1023,7 @@ class GpuStereoMatcher:
         if self.min_disparity < 0 or (self.min_disparity + self.num_disparities) * 16 >= 32768:
             raise ValueError("disparity range outside the 16-bit fixed-point range")
         self.queue = dev.new_queue(profiling=profiling)
+        self._stages: dict[str, HostStage] = {}  # the outputs of a run begun ahead, by name (_enqueue)
         self._depth_fresh = False  # the "depth" buffer holds the map the last call returned
         self.profiling = bool(profiling)
         self.exact_division = bool(dev.device.single_fp_config & self.cl.device_fp_config.CORRECTLY_ROUNDED_DIVIDE_SQRT)
@@ -1196,6 +1198,9 @@ class GpuStereoMatcher:
         for _, kern, _, _, args in calls:
             kern.set_args(*args)
         self._calls = [(name, kern, gs, ls) for name, kern, gs, ls, _ in calls]
+        for stage in self._stages.values():  # of the size before
+            stage.close()
+        self._stages = {}
         self._shape = (h, w)
         mb = (2 * n * nd + 64 * n) / 2**20
         log.debug("GPU matcher ready: %dx%d, %d disparities from %d, about %.0f MB on %s",
@@ -1210,13 +1215,19 @@ class GpuStereoMatcher:
                  what: tuple[str, ...], block: bool) -> tuple:
         """Queue a frame's matching and the copies of ``what`` back. ``block``: the last copy waits (:meth:`_run`);
         otherwise nothing waits (:meth:`start`) and the returned value keeps what must stay alive until
-        :meth:`_done`: the inputs, the copies' events and the outputs."""
+        :meth:`_done`: the inputs, the copies' events and the outputs. Without ``block`` the outputs go to memory of
+        the driver's (:class:`ohs.compute.stage.HostStage`): asked for an ordinary array, NVIDIA's driver holds the
+        call until the matching is done, and nothing would run beside it."""
         cl, q = self.cl, self.queue
         self._depth_fresh = False
         h, w = left.shape
         if self._shape != (h, w):
             self._setup(h, w)
         b = self._b
+        if not block:  # before the kernels: making this memory waits for what is queued
+            for name in what:
+                if name not in self._stages:
+                    self._stages[name] = HostStage(self.dev, q, (h, w))
         hold = [np.ascontiguousarray(left), np.ascontiguousarray(right)]  # alive until the queue is done
         # The events of the non-blocking copies are kept until the blocking copy at the end has
         # returned. pyopencl waits for such an event when it is dropped, and it does that without
@@ -1230,21 +1241,26 @@ class GpuStereoMatcher:
             copies += [cl.enqueue_copy(q, b["lkl"], hold[2], is_blocking=False),
                        cl.enqueue_copy(q, b["lkr"], hold[3], is_blocking=False)]
         events = [(name, launches.launch(q, kern, "matcher." + name, gs, ls)) for name, kern, gs, ls in self._calls]
-        outs = [np.empty((h, w), np.float32) for _ in what]
-        for i, (name, out) in enumerate(zip(what, outs)):
-            copies.append(cl.enqueue_copy(q, out, b[name], is_blocking=block and i == len(what) - 1))
-        if not block:
+        if block:
+            outs = [np.empty((h, w), np.float32) for _ in what]
+            for i, (name, out) in enumerate(zip(what, outs)):
+                copies.append(cl.enqueue_copy(q, out, b[name], is_blocking=i == len(what) - 1))
+        else:
+            outs = [self._stages[name] for name in what]
+            copies += [stage.start(b[name]) for name, stage in zip(what, outs)]
             q.flush()  # the device starts now
         return what, outs, events, copies, hold
 
     def _done(self, pending: tuple) -> list[np.ndarray]:
         """The outputs of :meth:`_enqueue`, waited for (without holding Python's lock: the queue is in order, so the
-        last copy's event stands for all of it)."""
+        outputs' events stand for all of it)."""
         what, outs, events, copies, hold = pending
-        self.cl.wait_for_events([copies[-1]])  # at once after a blocking copy
+        self.cl.wait_for_events(copies[-len(what):])  # every output's, so that a copy that failed is seen; at once
+        # after a blocking copy
         if self.profiling:
             self.last_timings_ms = {name: (e.profile.end - e.profile.start) * 1e-6 for name, e in events}
         del copies, hold  # all done by now: nothing left to wait for
+        outs = [o.take() if isinstance(o, HostStage) else o for o in outs]
         self._depth_fresh = "depth" in what and self.exact_division
         return outs
 

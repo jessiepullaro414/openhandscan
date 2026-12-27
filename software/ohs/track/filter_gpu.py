@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 
 from ohs.compute import launches
+from ohs.compute.stage import HostStage
 
 __all__ = ["TrackingFilterGpu"]
 
@@ -204,6 +205,7 @@ class TrackingFilterGpu:
         n0, n = self.w0 * self.h0 * 4, self.w * self.h * 4
         self._in = cl.Buffer(ctx, mf.READ_ONLY, size=n0)
         self._out = cl.Buffer(ctx, mf.WRITE_ONLY, size=n0)
+        self._stage = HostStage(dev, self.queue, (self.h0, self.w0))
         self._work = [cl.Buffer(ctx, mf.READ_WRITE, size=n) for _ in range(5)]  # dd, vf, nh, dh, res
         self._keep = cl.Buffer(ctx, mf.READ_WRITE, size=self.w * self.h)
         self._g = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=g)
@@ -247,19 +249,19 @@ class TrackingFilterGpu:
            self.n_elem, self.max_change, res, self._keep)
         go(q, self._up, "track_filter.up", w0s, None, res, self._keep, self.w, self.h, self.w0, self.h0, 1.0 / self.f,
            self._out)
-        out = np.empty((self.h0, self.w0), np.float32)
-        ev = cl.enqueue_copy(q, out, self._out, is_blocking=False)
+        ev = self._stage.start(self._out)  # not into an ordinary array: ohs.compute.stage says why
         q.flush()  # the device starts now
-        return out, ev, hold
+        return ev, hold
 
     def finish(self, pending: tuple) -> np.ndarray:
         """The filtered map of :meth:`start` (waits for the device, without holding Python's lock)."""
-        out, ev, _hold = pending
+        ev, _hold = pending
         self.cl.wait_for_events([ev])  # the queue is in order: the upload and the kernels are done too
-        return out
+        return self._stage.take()
 
     def close(self) -> None:
         """Release the GPU buffers."""
+        self._stage.close()
         for b in (self._in, self._out, *self._work, self._keep, self._g, self._el):
             b.release()
         self._work = []
