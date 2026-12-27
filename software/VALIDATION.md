@@ -13730,7 +13730,27 @@ rows are not evenly spaced in time. Not tried: the real scanner, fast movement, 
 
 Make mesh of 3,000 pictures (50 s) of a real scan: `mesh.ply`, `laser_points.ply` and `trajectory.csv` byte for byte the same before and after. That run did not use the joint laser fit, so the check does not cover it.
 
-**Not known yet:** what Make mesh gains on the laptop (at most the 385 s, less what then waits elsewhere); the first pair of timings was spoiled by other programs. The mini PC gives no times at present: its processor ran at a quarter of its clock that evening, idle too.
+**Make mesh on the laptop, before and after, 2026-12-27.** One run each; the two short pairs with the PC quiet (others' load 7 % of the processor). "Before" was e3ca6a5, "after" d14d697.
+
+| scan | whole job | track | straighten | refine |
+|---|---|---|---|---|
+| 3,000 pictures | 254 to 244 s | 128.2 to 118.5 s | 105.5 to 105.3 s | 13.3 to 13.5 s |
+| 161108, 5,869 pictures, joint laser fit used | 453 to 425 s | 254.3 to 228.0 s | 169.4 to 170.1 s | 19.4 to 19.6 s |
+| Scan 3, 10,698 pictures, with the profiler | 1552 to 1360 s | 999 to 857 s | 504 to 455 s | 36 to 35 s |
+
+So 4 and 6 % of the whole job in the fair pairs. The Scan 3 pair had other programs' load in both runs and is not a fair one (straighten fell by 10 % too, which the change does not touch). `mesh.ply`, `laser_points.ply` and
+`trajectory.csv` are byte for byte the same in both short pairs, the one with the joint fit included.
+
+Most of the wait moved: on Scan 3 the call that begins a depth went from 391 to 7 s, but the upload in `GpuTsdfVolume.integrate`, which waits for its copy, from 6 to 270 s: the card is still matching the next frame then. The mini PC gives no times at
+present: its processor runs at a quarter of its clock, idle too.
+
+## Packed kernels for the depth's path costs (an option, off, 2026-12-27)
+
+`GpuTuning(vertical="packed", horizontal="packed")` makes the same path costs with fuller work-groups and fewer instructions (module docstring of `ohs/vision/depth_gpu.py`). Where the built kernels do not fit a device the matcher takes today's.
+
+On the Radeon 680M, full size, 304 disparities, time on the card (four runs of the comparison on 2026-12-26, this program text): the matcher 90 to 93 ms with today's kernels, 71 to 75 ms with the packed ones. Over 2,700 outputs compared
+byte for byte with today's, real and made-up pairs, none different. At half size the driver's clock gave the packed vertical kernel 0.01 ms, which cannot be right, so there is no figure for half size. Packing the rows helps most; other group
+shapes were slower. On the NVIDIA card it is not measured yet, so the default is unchanged.
 
 ## What the metrics mean
 

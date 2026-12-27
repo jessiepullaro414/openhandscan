@@ -88,13 +88,32 @@ latency and instruction issue, not by memory bandwidth (removing all their DRAM 
 nothing), and their local-memory layouts are padded against bank conflicts. Device memory: about
 ``W * H * (2 * ND + 64)`` bytes (450 MB at 1280x800), allocated at the first frame.
 
+Packed kernels (``GpuTuning.vertical`` / ``horizontal`` = ``"packed"``; ``"team"``, the kernels described
+above, is the default until the packed ones are measured on both cards)
+--------------------------------------------------------------------------------------------------------
+The same results bit for bit from fewer instructions and fuller work-groups (``_SOURCE_PACKED``):
+
+* The path step in saturating form: with ``M = max(m + P2 - L, 0)`` for a cost and its neighbours, the new
+  cost is ``C + P2 - max(M, max(Ml, Mr) - P1, 0)``, one operation fewer per pair, and a path starts without a
+  special case. AMD only (``packed_sat``); elsewhere the usual form.
+* The right census is read from local memory at fixed offsets, laid out so that the work-items of a group
+  that read together use different banks. In the vertical kernel a work-item holds ``packed_cols`` = 2
+  neighbouring columns, which share all but one of their census reads (17 for 32 costs, not 32).
+* A group holds as many lines as fill whole 32-wide waves (:func:`packed_lines`): 5 rows of 19 work-items fill
+  95 of 96 lanes, one row 19 of 32.
+* The winner: the sum's index travels in the low bits of the 16-bit sum, uniqueness is a bit per cell.
+* ``scratch`` of the vertical kernel is kept group by group (the same bytes in all).
+
+Where they do not fit a device (work-group size, local memory; also when only the built program shows it, or it
+does not build) the matcher takes the team kernels.
+
 One matcher per thread (it owns a command queue, kernels and buffers).
 """
 from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import cv2
@@ -303,6 +322,7 @@ inline uint tmin32(__local const uint* p) { uint m = p[0]; for (int i = 1; i < T
 inline uint tany(__local const uchar* p) { uint m = 0; for (int i = 0; i < TS; ++i) m |= p[i]; return m; }
 #endif
 
+#if !PACKED_V   /* 1: the packed kernel of _SOURCE_PACKED instead (undefined counts as 0) */
 /* ------------------------------------------------------------------ vertical paths (2)
    One team of TS work-items per column, NV columns per work-group. The right census row segment
    the group needs (columns x0 - DMAX .. x0 + NV - 1 - DMIN) is staged in local memory; the next
@@ -409,6 +429,8 @@ void sgm_vertical(__global const ulong2* restrict cl, __global const ulong2* res
     }
 }
 
+#endif
+#if !PACKED_H
 /* ---------------------------------------- horizontal paths (2) + winner-take-all + uniqueness
    One team per row, NHR rows per work-group. The right census of the columns in the search
    window lives in a ring buffer in local memory (one new column per step). The left-to-right
@@ -561,6 +583,7 @@ void sgm_horizontal(__global const ulong2* restrict cl, __global const ulong2* r
     }
 }
 
+#endif
 /* ------------------------------------------------- left-right check + 3x3 median (replicate)
    The check is OpenCV's: a disparity is dropped when both its floor and its ceiling land on right
    pixels whose winning disparity differs by more than LRMAX. Then the median of the 3x3
@@ -918,6 +941,539 @@ __kernel void sigma_z(__global const float* restrict depth, __global const float
 }
 """
 
+# Appended to _SOURCE when GpuTuning asks for a packed kernel (module docstring, "Packed kernels").
+_SOURCE_PACKED = r"""
+/* ===================================================================== packed aggregation kernels
+   The same recursion, sums and winner as sgm_vertical / sgm_horizontal above, bit for bit; only the
+   arithmetic, the local-memory layout and the shape of the work-groups differ (module docstring,
+   "Packed kernels"). Further constants: VC VQ work-items across the columns and columns per
+   work-item, HR rows per group, PSAT 1: the path step in saturating form.
+   Disparities are held as pairs (ushort2), NP pairs a work-item. */
+#define NP (DPT / 2)
+#define NW (DPT / 4)                      /* 32-bit words of DPT bytes */
+#define NQ ((TS + 7) / 8)                 /* uint4 that hold a team's 16-bit partial minima ... */
+#define MS (NQ | 1)                       /* ... and their stride: odd, so eight lines use all local banks */
+#define NR4 ((TS + 3) / 4)                /* the same for 32-bit partial winners */
+#define RS (NR4 | 1)
+
+/* L' = C + min(L, min(left, right) + P1, m + P2) - m, with CB = C + P2 (PSAT) or C (otherwise).
+   PSAT: with M = max(m + P2 - L, 0) = P2 - min(L - m, P2) for the three costs, the same value is
+   C + P2 - max(M, max(Ml, Mr) - P1, 0). A missing neighbour (BIG) gives M = 0. A path starts with
+   L = left = right = m = 0, which gives L' = C. */
+#if PSAT
+#define CBASE P2
+#else
+#define CBASE 0
+#endif
+/* (a.y, b.x): the pair between two neighbouring pairs, as one shift of two registers */
+#define PAIR2(a, b) as_ushort2((as_uint(a) >> 16) | (as_uint(b) << 16))
+inline void path_step(__private ushort2* L, __private const ushort2* CB, const ushort left, const ushort right,
+                      const ushort m)
+{
+    const ushort2 k = (ushort2)(m + P2);
+#if PSAT
+    ushort2 M[NP + 1];
+    #pragma unroll
+    for (int j = 0; j < NP; ++j) M[j] = sub_sat(k, L[j]);
+    const ushort2 e = sub_sat(k, (ushort2)(right, left));
+    M[NP] = e;                                    /* .x: the right neighbour; e.y: the left one */
+    ushort2 a = PAIR2(e, M[0]);
+    #pragma unroll
+    for (int j = 0; j < NP; ++j) {
+        const ushort2 b = PAIR2(M[j], M[j + 1]);
+        L[j] = CB[j] - max(M[j], sub_sat(max(a, b), (ushort2)(P1)));
+        a = b;
+    }
+#else
+    ushort2 a = (ushort2)(left, L[0].x);
+    #pragma unroll
+    for (int j = 0; j < NP; ++j) {
+        const ushort2 b = j < NP - 1 ? (ushort2)(L[j].y, L[(j + 1) % NP].x) : (ushort2)(L[j].y, right);
+        const ushort2 v = min(min(L[j], k), min(a, b) + (ushort2)(P1));
+        L[j] = v + (CB[j] - (ushort2)(m));   /* mod 2^16: the sum is C + v - m >= 0 */
+        a = b;
+    }
+#endif
+}
+
+inline uint cost_from(const ulong2 a, const ulong2 b, const uint base)
+{
+    return (uint)(popcount(a.x ^ b.x) + popcount(a.y ^ b.y)) + base;
+}
+
+inline ushort pmin(__private const ushort2* v)   /* the smallest of a work-item's 16-bit values */
+{
+    ushort2 m = v[0];
+    #pragma unroll
+    for (int j = 1; j < NP; ++j) m = min(m, v[j]);
+    return min(m.x, m.y);
+}
+
+/* a team's minimum of 16-bit values (NQ uint4, unused places 0xFFFF) */
+inline ushort tmin16p(__local const uint4* p)
+{
+    ushort8 v = as_ushort8(p[0]);
+    #pragma unroll
+    for (int i = 1; i < NQ; ++i) v = min(v, as_ushort8(p[i]));
+    const ushort4 a = min(v.lo, v.hi);
+    const ushort2 b = min(a.lo, a.hi);
+    return min(b.x, b.y);
+}
+inline uint tmin32p(__local const uint4* p)
+{
+    uint4 v = p[0];
+    #pragma unroll
+    for (int i = 1; i < NR4; ++i) v = min(v, p[i]);
+    const uint2 a = min(v.lo, v.hi);
+    return min(a.x, a.y);
+}
+
+/* DPT path costs or sums as bytes in NW words */
+inline void load_bytes(__private uint* w, __global const uchar* p)
+{
+#if DPT == 16
+    const uint4 v = vload4(0, (__global const uint*)p);
+    w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
+#else
+    const uint2 v = vload2(0, (__global const uint*)p);
+    w[0] = v.x; w[1] = v.y;
+#endif
+}
+inline void store_bytes(__private const uint* w, __global uchar* p)
+{
+#if DPT == 16
+    vstore4((uint4)(w[0], w[1], w[2], w[3]), 0, (__global uint*)p);
+#else
+    vstore2((uint2)(w[0], w[1]), 0, (__global uint*)p);
+#endif
+}
+/* bytes to pairs and back: one byte-permute instruction each where the compiler offers it (AMD), else plain
+   conversions; the same values */
+#ifdef __has_builtin
+#if __has_builtin(__builtin_amdgcn_perm) && !defined(NO_PERM)
+#define HAVE_PERM 1
+#endif
+#endif
+#ifdef HAVE_PERM
+inline ushort2 blo(const uint w) { return as_ushort2(__builtin_amdgcn_perm(w, w, 0x0C010C00u)); }
+inline ushort2 bhi(const uint w) { return as_ushort2(__builtin_amdgcn_perm(w, w, 0x0C030C02u)); }
+inline uint bytes4(const ushort2 a, const ushort2 b) { return __builtin_amdgcn_perm(as_uint(b), as_uint(a), 0x06040200u); }
+#else
+inline ushort2 blo(const uint w) { return convert_ushort2(as_uchar4(w).lo); }
+inline ushort2 bhi(const uint w) { return convert_ushort2(as_uchar4(w).hi); }
+inline uint bytes4(const ushort2 a, const ushort2 b) { return as_uint(convert_uchar4((ushort4)(a, b))); }
+#endif
+inline void pack_bytes(__private uint* w, __private const ushort2* v)   /* values <= 255 */
+{
+    #pragma unroll
+    for (int i = 0; i < NW; ++i) w[i] = bytes4(v[2 * i], v[2 * i + 1]);
+}
+
+#if PACKED_V
+/* ------------------------------------------------------------------ vertical paths (2), packed
+   VC work-items in dimension 0, each with VQ neighbouring columns, times a team of TS in
+   dimension 1. The column x0 + cc * VQ + q uses the staged right census element
+   i = cc * VQ + q + ND - 1 - k0 - j for its cell j, so a work-item's columns share all but VQ - 1 of
+   their elements. Element i is kept at i / VQ + (i % VQ) * SEGH: for the work-items of one team
+   index the reads are neighbours in memory (no bank conflicts), at offsets known when compiling.
+   `scratch` is this kernel's own: each group keeps its columns together, row after row (x0 * H + y * wg + column),
+   which is W * H * ND bytes in all and spares a jump of W * ND bytes at every step. */
+#define VN (VC * VQ)
+#define SEGN (ND + VN - 1)
+#define SEGH ((((SEGN + VQ - 1) / VQ + 3) / 8) * 8 + 4)   /* 4 mod 8, >= SEGN / VQ */
+#define NLV (VC * TS)
+#define NPREP ((SEGN + NLV - 1) / NLV)
+#define SLOTV(i) ((i) / VQ + ((i) % VQ) * SEGH)
+/* the costs (+ CBASE) of a work-item's columns: element n = 0 .. DPT + VQ - 2 is cell n - (VQ - 1 - q) of column q */
+inline void column_costs(__private ushort2* CB, __local const ulong2* seg, __private const ulong2* a,
+                         const int sbase, const bool strip, const int xi0)
+{
+    uint c[VQ * DPT];
+    #pragma unroll
+    for (int n = 0; n < DPT + VQ - 1; ++n) {
+        const int o = DPT * VQ + VQ - 2 - n;                    /* >= 0: C's division rounds down */
+        const ulong2 e = seg[sbase - DPT + o / VQ + (o % VQ) * SEGH];
+        #pragma unroll
+        for (int q = 0; q < VQ; ++q) {
+            const int j = n - (VQ - 1 - q);
+            if (j >= 0 && j < DPT) c[q * DPT + j] = cost_from(a[q], e, CBASE);
+        }
+    }
+    if (strip) {
+        #pragma unroll
+        for (int n = 0; n < DPT + VQ - 1; ++n) {
+            const bool out = xi0 - n < 0;
+            #pragma unroll
+            for (int q = 0; q < VQ; ++q) {
+                const int j = n - (VQ - 1 - q);
+                if (j >= 0 && j < DPT) c[q * DPT + j] = out ? (uint)(CMAX + CBASE) : c[q * DPT + j];
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < VQ * NP; ++j) CB[j] = as_ushort2(c[2 * j] | (c[2 * j + 1] << 16));
+}
+__kernel __attribute__((reqd_work_group_size(VC, TS, 1)))
+void sgm_vertical(__global const ulong2* restrict cl, __global const ulong2* restrict cr,
+                  __global uchar* restrict scratch, __global uchar* restrict sv, __global ushort* restrict svmin)
+{
+    const int cc = get_local_id(0), t = get_local_id(1);
+    const int lid = t * VC + cc;
+    const int x0 = get_group_id(0) * VN;
+    const int x = x0 + cc * VQ;
+    const int xs0 = x0 - DMAX;            /* image column of element 0 */
+    const int k0 = t * DPT;
+    const bool strip = xs0 < 0;           /* the whole group: some cells have no right pixel (cost CMAX) */
+    const int sbase = cc + (ND - k0) / VQ;   /* VQ * sbase + VQ - 2 is the element of cell 0 of the last column */
+    const int xi0 = xs0 + VQ * sbase + VQ - 2;  /* ... and its image column */
+    const int wg = min(VN, W - x0);       /* columns of this group inside the image */
+    __global uchar* gs = scratch + (size_t)x0 * H * ND;
+    __local ulong2 seg[2][VQ * SEGH];
+    __local ushort2 edge[2][TS + 2][VN];  /* first and last cost of team member t at t + 1, BIG around them */
+    __local uint4 mn[2][VN][MS];
+    __local uint4 mv[2][VN][MS];
+    /* where to load from: always inside the image. A column beyond the right edge computes with the last one's data and
+       stores nothing; a staged element left of the image gets the cost CMAX (strip), whatever its data */
+    int xr[NPREP], xl[VQ];
+    uint kg[VQ];                          /* the column's bytes in a row of the group */
+    #pragma unroll
+    for (int i = 0; i < NPREP; ++i) xr[i] = clamp(xs0 + min(lid + i * NLV, SEGN - 1), 0, W - 1);
+    #pragma unroll
+    for (int q = 0; q < VQ; ++q) {
+        xl[q] = min(x + q, W - 1);
+        kg[q] = (uint)((xl[q] - x0) * ND + k0);
+    }
+    #pragma unroll
+    for (int i = 0; i < NPREP; ++i) {
+        const int ii = lid + i * NLV;
+        if (ii < SEGN) seg[0][SLOTV(ii)] = cr[xr[i]];
+    }
+    for (int i = lid; i < 2 * VN * MS; i += NLV) {
+        ((__local uint4*)mn)[i] = (uint4)(0xFFFFFFFFu);
+        ((__local uint4*)mv)[i] = (uint4)(0xFFFFFFFFu);
+    }
+    ulong2 a[VQ];
+    ushort2 L[VQ * NP], CB[VQ * NP];
+    ushort left[VQ], right[VQ], mprev[VQ];
+    #pragma unroll
+    for (int q = 0; q < VQ; ++q) {
+        a[q] = cl[xl[q]];
+        left[q] = right[q] = mprev[q] = 0;
+        if (t == 0) {
+            edge[0][0][q * VC + cc] = edge[1][0][q * VC + cc] = (ushort2)(BIG);
+            edge[0][TS + 1][q * VC + cc] = edge[1][TS + 1][q * VC + cc] = (ushort2)(BIG);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < VQ * NP; ++j) L[j] = (ushort2)(0);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    /* top-down: the costs of every row go to scratch */
+    for (int y = 0; y < H; ++y) {
+        const int b = y & 1;
+        const int y1 = min(y + 1, H - 1);     /* after the last row the other direction starts with it */
+        ulong2 pre[NPREP], a1[VQ];
+        #pragma unroll
+        for (int i = 0; i < NPREP; ++i) pre[i] = cr[y1 * W + xr[i]];
+        #pragma unroll
+        for (int q = 0; q < VQ; ++q) a1[q] = cl[y1 * W + xl[q]];
+        column_costs(CB, seg[b], a, sbase, strip, xi0);
+        #pragma unroll
+        for (int q = 0; q < VQ; ++q) {
+            const int col = q * VC + cc;
+            uint w[NW];
+            path_step(L + q * NP, CB + q * NP, left[q], right[q], mprev[q]);
+            pack_bytes(w, L + q * NP);
+            if (x + q < W) store_bytes(w, gs + (size_t)y * (wg * ND) + kg[q]);
+            edge[b][t + 1][col] = (ushort2)(L[q * NP].x, L[q * NP + NP - 1].y);
+            ((__local ushort*)mn[b][col])[t] = pmin(L + q * NP);
+        }
+        #pragma unroll
+        for (int i = 0; i < NPREP; ++i) {
+            const int ii = lid + i * NLV;
+            if (ii < SEGN) seg[b ^ 1][SLOTV(ii)] = pre[i];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int q = 0; q < VQ; ++q) {
+            const int col = q * VC + cc;
+            left[q] = edge[b][t][col].y;
+            right[q] = edge[b][t + 2][col].x;
+            mprev[q] = tmin16p(mn[b][col]);
+            a[q] = a1[q];
+        }
+    }
+
+    /* bottom-up: added to them, stored relative to the pixel's smallest sum (saturated) */
+    uint tb[VQ * NW];
+    #pragma unroll
+    for (int q = 0; q < VQ; ++q) {
+        pack_bytes(tb + q * NW, L + q * NP);
+        left[q] = right[q] = mprev[q] = 0;
+    }
+    #pragma unroll
+    for (int j = 0; j < VQ * NP; ++j) L[j] = (ushort2)(0);
+    for (int s = H; s < 2 * H; ++s) {
+        const int b = s & 1;
+        const int y = 2 * H - 1 - s;
+        const int y1 = max(y - 1, 0);
+        ulong2 pre[NPREP], a1[VQ];
+        uint tb1[VQ * NW];
+        ushort2 S[VQ * NP];
+        #pragma unroll
+        for (int i = 0; i < NPREP; ++i) pre[i] = cr[y1 * W + xr[i]];
+        #pragma unroll
+        for (int q = 0; q < VQ; ++q) {
+            a1[q] = cl[y1 * W + xl[q]];
+            load_bytes(tb1 + q * NW, gs + (size_t)y1 * (wg * ND) + kg[q]);
+        }
+        column_costs(CB, seg[b], a, sbase, strip, xi0);
+        #pragma unroll
+        for (int q = 0; q < VQ; ++q) {
+            const int col = q * VC + cc;
+            path_step(L + q * NP, CB + q * NP, left[q], right[q], mprev[q]);
+            #pragma unroll
+            for (int i = 0; i < NW; ++i) {
+                S[q * NP + 2 * i] = blo(tb[q * NW + i]) + L[q * NP + 2 * i];
+                S[q * NP + 2 * i + 1] = bhi(tb[q * NW + i]) + L[q * NP + 2 * i + 1];
+            }
+            edge[b][t + 1][col] = (ushort2)(L[q * NP].x, L[q * NP + NP - 1].y);
+            ((__local ushort*)mn[b][col])[t] = pmin(L + q * NP);
+            ((__local ushort*)mv[b][col])[t] = pmin(S + q * NP);
+        }
+        #pragma unroll
+        for (int i = 0; i < NPREP; ++i) {
+            const int ii = lid + i * NLV;
+            if (ii < SEGN) seg[b ^ 1][SLOTV(ii)] = pre[i];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int q = 0; q < VQ; ++q) {
+            const int col = q * VC + cc;
+            const ushort m2 = tmin16p(mv[b][col]);
+            ushort2 r[NP];
+            uint w[NW];
+            #pragma unroll
+            for (int j = 0; j < NP; ++j) r[j] = min(S[q * NP + j] - (ushort2)(m2), (ushort2)(255));
+            pack_bytes(w, r);
+            if (x + q < W) {
+                store_bytes(w, sv + ((size_t)y * W + x0) * ND + kg[q]);
+                if (t == 0) svmin[y * W + x + q] = m2;
+            }
+            left[q] = edge[b][t][col].y;
+            right[q] = edge[b][t + 2][col].x;
+            mprev[q] = tmin16p(mn[b][col]);
+            a[q] = a1[q];
+        }
+        #pragma unroll
+        for (int i = 0; i < VQ * NW; ++i) tb[i] = tb1[i];
+    }
+}
+#endif
+
+#if PACKED_H
+/* ---------------------------------------- horizontal paths (2) + winner + uniqueness, packed
+   HR rows in dimension 0 times a team of TS in dimension 1. The ring of the right census has its
+   last DPT - 1 slots a second time in front of slot 0, so a work-item reads its DPT neighbours at
+   fixed offsets; an odd stride puts the rows on different local banks. The sum is kept without the
+   per-pixel svmin (<= 255 + 2 * 224, which with the index in the low bits still fits 16 bits). */
+#define MIR (DPT - 1)
+#define RSTR ((RING + DPT) | 1)
+inline void ring_put(__local ulong2* ring, const int xc, const ulong2 v)
+{
+    const int sl = xc % RING;
+    ring[MIR + sl] = v;
+    if (sl >= RING - MIR) ring[sl - (RING - MIR)] = v;
+}
+inline void row_costs(__private ushort2* CB, __local const ulong2* ring, const ulong2 a, const int x, const int k0)
+{
+    /* slot of the right pixel x - DMIN - k0 of cell 0; any slot of the ring where there is none */
+    int sl = x % RING - (DMIN + k0) % RING;
+    sl += sl < 0 ? RING : 0;
+    const int xr0 = x - DMIN - k0;
+    uint c[DPT];
+    #pragma unroll
+    for (int j = 0; j < DPT; ++j) c[j] = cost_from(a, ring[sl + (MIR - j)], CBASE);
+    if (x < DMAX) {
+        #pragma unroll
+        for (int j = 0; j < DPT; ++j) c[j] = xr0 < j ? (uint)(CMAX + CBASE) : c[j];
+    }
+    #pragma unroll
+    for (int j = 0; j < NP; ++j) CB[j] = as_ushort2(c[2 * j] | (c[2 * j + 1] << 16));
+}
+#define ALLC (((1u << NP) - 1u) * 0x00010001u)   /* a bit for each cell of a work-item */
+/* value e (0 .. DPT - 1) of a work-item's DPT */
+inline int pick(__private const ushort2* v, const int e)
+{
+    /* selected as values (select): a choice between array elements would keep the array in memory */
+    const uint4 lo_ = (uint4)(as_uint(v[0]), as_uint(v[1]), as_uint(v[2]), as_uint(v[3]));
+#if DPT == 16
+    const uint4 hi_ = (uint4)(as_uint(v[4]), as_uint(v[5]), as_uint(v[6]), as_uint(v[7]));
+    const uint4 a = select(lo_, hi_, (uint4)(e & 8) == (uint4)(8));
+#else
+    const uint4 a = lo_;
+#endif
+    const uint2 b = select(a.lo, a.hi, (uint2)(e & 4) == (uint2)(4));
+    const uint w = select(b.x, b.y, (uint)(e & 2));
+    return (int)((w >> ((e & 1) << 4)) & 0xFFFFu);
+}
+__kernel __attribute__((reqd_work_group_size(HR, TS, 1)))
+void sgm_horizontal(__global const ulong2* restrict cl, __global const ulong2* restrict cr,
+                    __global const uchar* restrict sv, __global const ushort* restrict svmin,
+                    __global uchar* restrict scratch, __global short* restrict disp, __global uint* restrict d2)
+{
+    const int r = get_local_id(0), t = get_local_id(1);
+    const int y = get_group_id(0) * HR + r;
+    const bool act = y < H;
+    const int k0 = t * DPT;
+    const int row = (act ? y : 0) * W;
+    __local ulong2 ring[HR][RSTR];
+    __local ushort2 edge[2][TS + 2][HR];  /* first and last cost of team member t at t + 1, BIG around them */
+    __local ushort2 sb[2][TS + 2][HR];    /* the same of the sums; read only where there is a neighbour */
+    __local uint4 mn[2][HR][MS];
+    __local uint4 red[2][HR][RS];
+    __local int bad[2][HR];               /* the last column (+ 1) whose winner is not unique */
+    for (int i = t * HR + r; i < 2 * HR * MS; i += TS * HR) ((__local uint4*)mn)[i] = (uint4)(0xFFFFFFFFu);
+    for (int i = t * HR + r; i < 2 * HR * RS; i += TS * HR) ((__local uint4*)red)[i] = (uint4)(0xFFFFFFFFu);
+    if (t == 0) {
+        edge[0][0][r] = edge[1][0][r] = edge[0][TS + 1][r] = edge[1][TS + 1][r] = (ushort2)(BIG);
+        bad[0][r] = bad[1][r] = 0;
+#if DMIN == 0
+        ring_put(ring[r], 0, cr[row]);    /* the only right pixel in the window of column 0 */
+#endif
+    }
+    ulong2 a = cl[row];
+    ushort2 L[NP];
+    #pragma unroll
+    for (int j = 0; j < NP; ++j) L[j] = (ushort2)(0);
+    ushort left = 0, right = 0, mprev = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    /* left to right (loads are always from inside the image; a row below it computes row 0 again and stores nothing) */
+    for (int x = 0; x < W; ++x) {
+        const int b = x & 1;
+        const int xn = x + 1 - DMIN;      /* the right column that enters the window at the next step */
+        const bool load_rc = t == 0 && x < W - 1 && xn >= 0;
+        const ulong2 a1 = cl[row + min(x + 1, W - 1)];
+        ulong2 rc = (ulong2)(0);
+        if (load_rc) rc = cr[row + xn];
+        ushort2 CB[NP];
+        uint w[NW];
+        row_costs(CB, ring[r], a, x, k0);
+        path_step(L, CB, left, right, mprev);
+        pack_bytes(w, L);
+        if (act) store_bytes(w, scratch + ((size_t)row + x) * ND + k0);
+        edge[b][t + 1][r] = (ushort2)(L[0].x, L[NP - 1].y);
+        ((__local ushort*)mn[b][r])[t] = pmin(L);
+        if (load_rc) ring_put(ring[r], xn, rc);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        left = edge[b][t][r].y;
+        right = edge[b][t + 2][r].x;
+        mprev = tmin16p(mn[b][r]);
+        a = a1;
+    }
+
+    /* right to left: the sums, the winner; its uniqueness is known one step later */
+    uint lw[NW], vw[NW];
+    pack_bytes(lw, L);
+    load_bytes(vw, sv + ((size_t)row + W - 1) * ND + k0);
+    uint svm = svmin[row + W - 1];
+    #pragma unroll
+    for (int j = 0; j < NP; ++j) L[j] = (ushort2)(0);
+    left = right = mprev = 0;
+    bool viol = false, owner = false;
+    int pend_d = INVALID;
+    uint pend_best = 0;
+    for (int x = W - 1; x >= -1; --x) {   /* x = -1 only finishes column 0 */
+        const int b = x & 1;
+        const bool tail = x < 0;
+        const int p1 = row + max(x - 1, 0);
+        const size_t o1 = (size_t)p1 * ND + k0;
+        const ulong2 a1 = cl[p1];
+        const uint svm1 = svmin[p1];
+        uint lw1[NW], vw1[NW];
+        load_bytes(lw1, scratch + o1);
+        load_bytes(vw1, sv + o1);
+        const int xn = x - 1 - DMAX;
+        const bool load_rc = t == 0 && xn >= 0;
+        ulong2 rc = (ulong2)(0);
+        if (load_rc) rc = cr[row + xn];
+        ushort2 S[NP];
+        if (!tail) {
+            ushort2 CB[NP], K[NP];
+            row_costs(CB, ring[r], a, x, k0);
+            path_step(L, CB, left, right, mprev);
+            #pragma unroll
+            for (int i = 0; i < NW; ++i) {
+                S[2 * i] = blo(vw[i]) + blo(lw[i]) + L[2 * i];
+                S[2 * i + 1] = bhi(vw[i]) + bhi(lw[i]) + L[2 * i + 1];
+            }
+            #pragma unroll
+            for (int j = 0; j < NP; ++j)
+                K[j] = as_ushort2(as_uint(S[j]) * DPT + (uint)((2 * j) | ((2 * j + 1) << 16)));
+            const uint km = pmin(K);      /* smallest sum, then smallest index */
+            ((__local uint*)red[b][r])[t] = ((km / DPT) << 16) | (uint)(k0 + km % DPT);
+            sb[b][t + 1][r] = (ushort2)(S[0].x, S[NP - 1].y);
+            edge[b][t + 1][r] = (ushort2)(L[0].x, L[NP - 1].y);
+            ((__local ushort*)mn[b][r])[t] = pmin(L);
+        }
+        if (viol) bad[b][r] = x + 2;      /* every work-item that writes, writes the same value */
+        if (load_rc) ring_put(ring[r], xn, rc);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        /* finish column x + 1 (see sgm_horizontal above for the rules) */
+        if (owner && act) {
+            short out = INVALID;
+            const uint kbp = pend_best & 0xFFFFu;
+            if (bad[b][r] != x + 2 && kbp > 0 && kbp < ND - 1) {
+                out = (short)pend_d;
+                const int dbest = DMIN + (int)kbp;
+                const int q = x + 1 - dbest;
+                if (q >= 0) atomic_min(&d2[row + q], (pend_best & 0xFFFF0000u) | (uint)dbest);
+            }
+            disp[row + x + 1] = out;
+        }
+        if (!tail) {
+            left = edge[b][t][r].y;
+            right = edge[b][t + 2][r].x;
+            mprev = tmin16p(mn[b][r]);
+            const uint best = tmin32p(red[b][r]);
+            const uint kb = best & 0xFFFFu, minR = best >> 16;     /* minR: without svmin */
+            const uint minS = minR + svm;
+            const ushort thr = (ushort)max((minS * 100u + (99u - UNIQ)) / (100u - UNIQ), UNIQ > 0 ? 1u : 0u);
+            /* cells with S + svmin >= thr, a bit each: cell 2 j at bit j, cell 2 j + 1 at bit 16 + j; without
+               the winner and its two neighbours (constants shifted by the winner's pair) */
+            const uint tr = (0x8000u - (uint)clamp((int)thr - (int)svm, 0, 0x7FFF)) * 0x00010001u;
+            uint fine = 0;                /* bit 15 of S + 0x8000 - tr: S >= tr (S < 0x8000: no carry) */
+            #pragma unroll
+            for (int j = 0; j < NP; ++j) fine = (fine >> 1) | ((as_uint(S[j]) + tr) & 0x80008000u);
+            fine >>= 16 - NP;
+            const int rel = (int)kb - k0;
+            const bool near_ = rel >= -1 && rel <= DPT;
+            const uint ex = near_ ? (((rel & 1) ? 0x00010003u : 0x00018001u) << ((rel + 2) >> 1)) >> 1 : 0u;
+            viol = ((fine | ex) & ALLC) != ALLC;
+            owner = rel >= 0 && rel < DPT;
+            if (owner) {
+                const int d = (int)kb;
+                int d16 = d * 16;
+                if (d > 0 && d < ND - 1) {
+                    const int sm = rel > 0 ? pick(S, rel - 1) : (int)sb[b][t][r].y;
+                    const int sp = rel < DPT - 1 ? pick(S, rel + 1) : (int)sb[b][t + 2][r].x;
+                    const int denom2 = max(sm + sp - 2 * (int)minR, 1);
+                    d16 += (int)floor((float)(sm - sp) * 8.0f / (float)denom2 + 0.5f);
+                }
+                pend_d = d16 + DMIN * 16;
+                pend_best = best + (svm << 16);
+            }
+        }
+        a = a1;
+        svm = svm1;
+        #pragma unroll
+        for (int i = 0; i < NW; ++i) { lw[i] = lw1[i]; vw[i] = vw1[i]; }
+    }
+}
+#endif
+"""
+
 
 @dataclass(frozen=True)
 class GpuTuning:
@@ -947,6 +1503,14 @@ class GpuTuning:
     # with two (288 / 304 / 336 / 400 / 512 disparities), and at 496 one row is slower (46.0 against 45.3 ms).
     lines_h_wide: int = 1
     dpt: int = 16  # disparities per work-item (8 or 16; the disparity count must be a multiple)
+    # The kernels of the two aggregation passes: "team" (the default) or "packed" (module docstring, "Packed kernels");
+    # the same output bit for bit, in any mix. The packed ones do not use lines_v / lines_h / lines_h_wide.
+    vertical: str = "team"
+    horizontal: str = "team"
+    packed_cols: int = 2  # packed vertical: neighbouring columns per work-item (1, 2 or 4)
+    packed_lines_v: int = 0  # packed vertical: work-items across the columns per group (0: packed_lines chooses)
+    packed_lines_h: int = 0  # packed horizontal: rows per group (0: packed_lines chooses)
+    packed_sat: bool | None = None  # the path step in saturating form (None: on AMD, which has the instruction)
 
 
 WIDE_TEAM = 16  # work-items a path line: larger teams take the kernels' other reduction (TSP in the program)
@@ -967,6 +1531,37 @@ def group_lines(team: int, lines: int, limit: int) -> int:
     if team > limit:
         raise RuntimeError(f"the GPU allows {limit} work-items per group, one path line of the matcher needs {team}")
     return min(lines, limit // team)
+
+
+LOCAL_SPARE = 256  # bytes of local memory left free of the packed kernels' arrays (the compiler's alignment)
+
+
+def packed_local_bytes(kernel: str, nd: int, dpt: int, lines: int, cols: int = 1) -> int:
+    """Local memory (bytes) of a packed kernel (``"vertical"`` or ``"horizontal"``) with ``lines`` work-items (of
+    ``cols`` columns each) or rows per group: the arrays in ``_SOURCE_PACKED``."""
+    ts = nd // dpt
+    ms = ((ts + 7) // 8) | 1
+    if kernel == "vertical":
+        vn = lines * cols
+        segh = ((nd + vn - 1 + cols - 1) // cols + 3) // 8 * 8 + 4
+        return 2 * cols * segh * 16 + 2 * (ts + 2) * vn * 4 + 4 * vn * ms * 16
+    rs = ((ts + 3) // 4) | 1
+    return lines * ((((nd + 16 + dpt) | 1) + 2 * ms + 2 * rs) * 16 + 4 * (ts + 2) * 4 + 8)
+
+
+def packed_lines(kernel: str, nd: int, dpt: int, limit: int, local_mem: int, cols: int = 1, want: int = 0) -> int:
+    """Lines per group of a packed kernel: ``want``, or as many as fit if that is fewer; with ``want`` = 0 the number
+    whose teams best fill whole waves of 32 work-items (the largest within 2 %). 0: not even one fits. Like
+    :func:`group_lines`, it changes the speed, not the result."""
+    ts = nd // dpt
+    top = int(want) if want > 0 else (max(1, 20 // cols) if kernel == "vertical" else 16)
+    fit = [n for n in range(1, top + 1)
+           if n * ts <= limit and packed_local_bytes(kernel, nd, dpt, n, cols) + LOCAL_SPARE <= local_mem]
+    if not fit or want > 0:
+        return max(fit, default=0)
+    fill = {n: n * ts / (32 * math.ceil(n * ts / 32)) for n in fit}
+    best = max(fill.values())
+    return max(n for n in fit if fill[n] >= best - 0.02)
 
 
 def gpu_unsupported(params: DepthParams) -> str | None:
@@ -1014,6 +1609,10 @@ class GpuStereoMatcher:
         t = self.tuning
         if t.dpt not in (8, 16) or self.num_disparities % t.dpt:
             raise ValueError(f"the disparity count ({self.num_disparities}) must be a multiple of {t.dpt}")
+        if t.vertical not in ("team", "packed") or t.horizontal not in ("team", "packed"):
+            raise ValueError("GpuTuning.vertical and horizontal must be \"team\" or \"packed\"")
+        if t.packed_cols not in (1, 2, 4) or t.packed_lines_v < 0 or t.packed_lines_h < 0:
+            raise ValueError("GpuTuning.packed_cols must be 1, 2 or 4 and packed_lines_v / packed_lines_h not negative")
         nbits = (2 * t.census_rx + 1) * (2 * t.census_ry + 1) - 1
         if nbits > 64:
             raise ValueError("the census window has more than 64 neighbours")
@@ -1032,6 +1631,7 @@ class GpuStereoMatcher:
         self._g5 = cv2.getGaussianKernel(5, 1.0).astype(np.float32).ravel()
         self._shape: tuple[int, int] | None = None
         self._lines = (int(t.lines_v), int(t.lines_h))  # path lines per work-group (vertical, horizontal): _setup
+        self._packed = (0, 0)  # lines per group of the packed kernels (vertical, horizontal; 0: team kernel): _setup
         self._k: dict[str, Any] = {}
         self._b: dict[str, Any] = {}
         self._calls: list[tuple] = []
@@ -1066,6 +1666,14 @@ class GpuStereoMatcher:
             "LSTRIP": 0 if p.pad_left else self.min_disparity + self.num_disparities,
             "NR": int(p.refine_norm_radius), "WR": len(self._win) // 2,
         }
+        pv, ph = self._packed
+        if pv or ph:  # only then: the options of the team kernels stay as they were
+            sat = t.packed_sat
+            if sat is None:
+                vendor = str(getattr(self.dev, "vendor", "")).lower()
+                sat = "advanced micro devices" in vendor or vendor.startswith("amd")
+            opts |= {"PACKED_V": int(pv > 0), "PACKED_H": int(ph > 0), "VC": max(pv, 1), "VQ": t.packed_cols,
+                     "HR": max(ph, 1), "PSAT": int(bool(sat))}
         out = [f"-D{k}={v}" for k, v in opts.items()]
         if self.exact_division:
             out.append("-cl-fp32-correctly-rounded-divide-sqrt")
@@ -1078,7 +1686,7 @@ class GpuStereoMatcher:
     def _check_limits(self) -> None:
         t, d = self.tuning, self.dev.device
         ts = self.num_disparities // t.dpt
-        nv, nh = self._lines
+        nv, nh = self._packed[0] or self._lines[0], self._packed[1] or self._lines[1]
         need = max(ts * nv, ts * nh, 256)
         if need > int(d.max_work_group_size):
             raise RuntimeError(f"the GPU allows {d.max_work_group_size} work-items per group, the matcher needs {need}")
@@ -1087,12 +1695,15 @@ class GpuStereoMatcher:
             want = {"sgm_vertical": ts * nv, "sgm_horizontal": ts * nh}.get(name, 256)
             if want > lim:
                 raise RuntimeError(f"kernel {name} allows {lim} work-items per group on this GPU, it needs {want}")
+        for name, packed in zip(("sgm_vertical", "sgm_horizontal"), self._packed):
+            if packed:  # packed_lines counted the arrays; the compiler may add to them
+                need = int(self._k[name].get_work_group_info(self.cl.kernel_work_group_info.LOCAL_MEM_SIZE, d))
+                if need > int(d.local_mem_size):
+                    raise RuntimeError(f"kernel {name} needs {need} bytes of local memory, this GPU has {d.local_mem_size}")
 
-    def _setup(self, h: int, w: int) -> None:
-        if w < GPU_MIN_SIZE or h < GPU_MIN_SIZE:  # the filter halos assume images larger than themselves
-            raise ValueError(f"images of {w}x{h} are too small for the GPU matcher "
-                             f"(at least {GPU_MIN_SIZE}x{GPU_MIN_SIZE})")
-        cl, t, p = self.cl, self.tuning, self.params
+    def _build(self, h: int, w: int) -> None:
+        """Build the program for ``w`` x ``h`` images and make its kernels; raises where they do not fit the device."""
+        cl, t = self.cl, self.tuning
         names = ("census", "support", "sgm_vertical", "sgm_horizontal", "lr_median", "median3", "spk_rows", "spk_merge",
                  "spk_count", "spk_apply", "lk_prep", "lk_grad", "lk_window", "finish", "hole_row", "sigma_z")
         # Path lines per work-group: the tuning's, or as many as fit the device's work-group limit (a wide
@@ -1104,11 +1715,20 @@ class GpuStereoMatcher:
         for attempt in range(2):
             want_h = t.lines_h if ts <= WIDE_TEAM else min(int(t.lines_h), max(int(t.lines_h_wide), 1))
             self._lines = (group_lines(ts, t.lines_v, lim_v), group_lines(ts, want_h, lim_h))
-            prg = self.dev.program(_SOURCE, self._options(w, h))
+            self._packed = (0, 0)
+            if "packed" in (t.vertical, t.horizontal):
+                lmem = int(self.dev.device.local_mem_size)
+                self._packed = tuple(
+                    packed_lines(name, self.num_disparities, t.dpt, lim, lmem, cols, want) if use == "packed" else 0
+                    for name, use, lim, cols, want in (
+                        ("vertical", t.vertical, lim_v, t.packed_cols, t.packed_lines_v),
+                        ("horizontal", t.horizontal, lim_h, 1, t.packed_lines_h)))
+            packed = any(self._packed)
+            prg = self.dev.program(_SOURCE + _SOURCE_PACKED if packed else _SOURCE, self._options(w, h))
             self._k = {n: cl.Kernel(prg, n) for n in names}
             self._k["lk_window_e2"] = cl.Kernel(prg, "lk_window")  # a second binding: the squared residual
             kv, kh = self._kernel_limit("sgm_vertical"), self._kernel_limit("sgm_horizontal")
-            nv, nh = self._lines
+            nv, nh = self._packed[0] or self._lines[0], self._packed[1] or self._lines[1]
             if attempt > 0 or (ts * nv <= kv and ts * nh <= kh) or min(kv, kh) < ts:
                 break  # fits (or cannot: _check_limits says why)
             lim_v, lim_h = min(lim_v, kv), min(lim_h, kh)
@@ -1117,10 +1737,30 @@ class GpuStereoMatcher:
                       "instead of %d / %d (the GPU allows %d work-items per group; one row where a line has more "
                       "than 16 work-items); the same depth",
                       self.num_disparities, ts, self._lines[0], self._lines[1], t.lines_v, t.lines_h, dev_limit)
+        if "packed" in (t.vertical, t.horizontal):
+            log.debug("GPU matcher: packed kernels with %d work-items of %d columns / %d rows per group (0: team kernel)",
+                      self._packed[0], t.packed_cols, self._packed[1])
         self._check_limits()
+
+    def _setup(self, h: int, w: int) -> None:
+        if w < GPU_MIN_SIZE or h < GPU_MIN_SIZE:  # the filter halos assume images larger than themselves
+            raise ValueError(f"images of {w}x{h} are too small for the GPU matcher "
+                             f"(at least {GPU_MIN_SIZE}x{GPU_MIN_SIZE})")
+        try:
+            self._build(h, w)
+        except Exception as exc:  # noqa: BLE001 - the driver's build error or a limit of the built kernels
+            if not any(self._packed):
+                raise
+            log.info("GPU matcher: the packed kernels cannot run on %s (%s); the team kernels instead, the same depth",
+                     self.device_name, (str(exc).splitlines() or [type(exc).__name__])[0])
+            log.debug("GPU matcher: the packed kernels: %s", exc)  # a build error with the compiler's whole log
+            self.tuning = replace(self.tuning, vertical="team", horizontal="team")  # for the next image size too
+            self._build(h, w)
+        cl, t, p = self.cl, self.tuning, self.params
         ctx, mf = self.dev.ctx, cl.mem_flags
         n = w * h
         nd = self.num_disparities
+        ts = nd // t.dpt
 
         def buf(nbytes: int) -> Any:
             return cl.Buffer(ctx, mf.READ_WRITE, size=int(nbytes))
@@ -1149,13 +1789,20 @@ class GpuStereoMatcher:
         lkl = b["lkl"] if self._lk_images else b["il"]
         lkr = b["lkr"] if self._lk_images else b["ir"]
         refine = bool(p.subpixel_refine)
+        gv, lv = (ts, int(math.ceil(w / nv)) * nv), (ts, nv)
+        gh, lh = (ts, int(math.ceil(h / nh)) * nh), (ts, nh)
+        pv, ph = self._packed
+        if pv:
+            gv, lv = (int(math.ceil(w / (pv * t.packed_cols))) * pv, ts), (pv, ts)
+        if ph:
+            gh, lh = (int(math.ceil(h / ph)) * ph, ts), (ph, ts)
         # (name, kernel, global, local, args): arguments are bound once, per frame only enqueued
         calls = [
             ("census", k["census"], g3d, l3d, (b["il"], b["ir"], b["cl"], b["cr"], b["d2"], b["ssize"], b["tex"])),
             ("support", k["support"], g2d, l2d, (b["tex"], b["sup"])),
-            ("sgm_vertical", k["sgm_vertical"], (ts, int(math.ceil(w / nv)) * nv), (ts, nv),
+            ("sgm_vertical", k["sgm_vertical"], gv, lv,
              (b["cl"], b["cr"], b["scratch"], b["sv"], b["svmin"])),
-            ("sgm_horizontal", k["sgm_horizontal"], (ts, int(math.ceil(h / nh)) * nh), (ts, nh),
+            ("sgm_horizontal", k["sgm_horizontal"], gh, lh,
              (b["cl"], b["cr"], b["sv"], b["svmin"], b["scratch"], b["raw"], b["d2"])),
             ("lr_median", k["lr_median"], g2d, l2d, (b["raw"], b["d2"], b["sup"], b["disp16"])),
         ]
