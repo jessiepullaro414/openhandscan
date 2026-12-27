@@ -13833,6 +13833,23 @@ A whole Make mesh on the laptop (RTX 3070 Ti, the PC quiet; mesh, laser points a
 So 7 to 9 % less; straighten is the sure part (a second, profiled run of 161108 had track at 188.0 s). Since e3ca6a5 (2026-12-26) 161108 went from 453 to 353 s and the 3,000 pictures from 254 to 205 s.
 In the profile the main thread hardly waits for the reader or the helpers any more; in straighten it waits for the thread that finds the laser lines (21.5 s of 152), in track the near check is the largest step on the processor (39 s of 188).
 
+## The near check and the laser lines made ahead (2026-12-27)
+
+In Make mesh two helper threads now make, before a frame's turn, what its pictures and the settings alone decide: the rectified pair, what the near check measures and the laser lines of both pictures (`FramePipeline.prepare`). The near switch, which
+needs the frame before, is still decided in the frame's turn. Work not begun, failed or made under other settings is made in the frame's turn. The live scan does not use it. `line_closures` takes up to 8 threads (4 before), by the processor's cores.
+
+161108 (5,869 pictures) on the mini PC (Ryzen 7 7735U, Radeon 680M, processor at full clock), joint laser fit used, runs in this order, seconds:
+
+| run | code | whole job | track | straighten | refine |
+|---|---|---|---|---|---|
+| 1 | before | 910 | 616.9 | 251.3 | 29.4 |
+| 2 | after | 842 | 562.1 | 240.4 | 27.8 |
+| 3 | after | 842 | 565.2 | 237.9 | 28.2 |
+| 4 | before | 883 | 600.1 | 244.9 | 27.1 |
+
+6 % less over the whole job. Mesh, laser points and trajectory of all three stages: the same bytes in all four runs. The gain in track is smaller than the time moved away from the main thread (near check 91 s, wait for the depth 94 s): the
+registration's `associate` took 103 s before and 240 s after. The likely reason is that the near verification (`NearDepth._agree`, many small calls) holds Python's lock in turns with it; not proven. **Not measured yet:** the laptop.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with

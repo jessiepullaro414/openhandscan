@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +97,8 @@ class SelfCalParams:
     block_s: float = 1.0
     #: measure, fit, measure again with the mended calibration (a line far off loses points the first time)
     rounds: int = 2
+    #: threads that read the pictures and their lines; this default is the least: a processor with more cores gives
+    #: more (:func:`_threads`). The result does not depend on it
     workers: int = 4
     #: after the tied mending each laser sheet is checked against the scan's own stereo depth beside its line and
     #: replaced when that shows it clearly wrong (:mod:`ohs.calib.sheetfit`); off: as before
@@ -225,6 +228,14 @@ def _crossing(a: np.ndarray, b: np.ndarray) -> tuple[float, float] | None:
     return (x, y) if np.hypot(x - c[0], y - c[1]) < 25.0 else None
 
 
+def _threads(workers: int) -> int:
+    """How many threads :func:`line_closures` uses: ``SelfCalParams.workers`` when it was set; at its default two fewer
+    than the processor has, at least the default and at most 8."""
+    if workers != SelfCalParams.workers:
+        return max(1, int(workers))
+    return max(workers, min(8, (os.cpu_count() or 1) - 2))
+
+
 def line_closures(reader: Any, calib: ScannerCalibration, params: SelfCalParams | None = None,
                   cancelled: Callable[[], bool] | None = None, progress: Callable[[float], None] | None = None
                   ) -> Closures:
@@ -296,7 +307,7 @@ def line_closures(reader: Any, calib: ScannerCalibration, params: SelfCalParams 
     rows: list[np.ndarray] = []
     crossings: list[tuple[float, ...]] = []
     if names and len(lit):
-        with ThreadPoolExecutor(max_workers=max(1, int(p.workers)), thread_name_prefix="ohs-selfcal") as pool:
+        with ThreadPoolExecutor(max_workers=_threads(p.workers), thread_name_prefix="ohs-selfcal") as pool:
             try:
                 for done, part in enumerate(pool.map(one, lit)):
                     rows += part[0]

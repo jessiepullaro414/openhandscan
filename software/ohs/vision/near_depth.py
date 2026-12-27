@@ -138,6 +138,15 @@ class NearDepth:
         self._d_hi = int(math.ceil(self.fB / (0.95 * self.z_min)))
         self._d_cut = self.fB / self.cut
 
+    def twin(self) -> "NearDepth":
+        """The same check with a matcher of its own, for another thread: OpenCV's matcher keeps buffers."""
+        return NearDepth(np.diag([self.fB, self.fB, 1.0]), 1.0, (self.W, self.H), self.cut, self.z_min, self.far)
+
+    @property
+    def limits(self) -> tuple:
+        """What a check's measurement depends on besides the pictures."""
+        return self.W, self.H, self.fB, self.cut, self.z_min, self.far
+
     def _near(self, left_r: np.ndarray, right_r: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The matched (textured) pixels and those nearer than the cut, at a quarter of the size."""
         q, sgbm, div = self._q, self._sq, 4

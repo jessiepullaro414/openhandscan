@@ -314,6 +314,16 @@ matched is handed to the cache (its writer thread keeps it), unless the matcher'
 while it ran (a fallback to the processor). The digest of a frame's pictures is made once when the frame
 was given to :func:`digest_once` (``process_recording`` does, in the thread that reads the frames).
 
+A frame prepared before its turn (:meth:`FramePipeline.prepare`; 2026-12-27; ``process_recording`` asks for it as each
+frame is read, nothing else does). What the raw pictures and the settings alone decide is made in helper threads
+(``ohs-prepare``): the rectified pair, what the near check measures (share, picture, agree; not its switch, which needs
+the frame before) and the laser lines of both pictures. :meth:`~FramePipeline.process`, :meth:`~FramePipeline.laser_frame`
+and the depth begun ahead take it for that same frame object: work that is running is waited for, work that has not
+begun is made in the frame's own turn, and so is work that failed (an error then surfaces there, as without this) or
+that was made under other settings or of other pictures. The results are the same to the last bit; ``timings_ms``'
+``rectify`` and ``near_check`` are then what the frame's own thread still spent on them, ``laser_extract_cpu`` stays
+the work's own time.
+
 A re-lock on probation (``PipelineParams.relock_probation``; 2026-12-18; Make mesh only: ``process_recording`` turns
 the default None on for a tracked markerless scan, every other pipeline, the live one too, keeps it off). A re-lock
 (a frame tracked after lost frames) that the IMU judge did not confirm ("agrees"; no vote for whatever reason, or no
@@ -343,9 +353,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from typing import Any, Callable
@@ -412,6 +423,8 @@ RELOCK_JOIN_MAX_MISS_MM = 3.0
 # ... and how many joins the report lists one by one (a flicker can join thousands; the count and the largest miss
 # cover them all)
 RELOCK_JOINS_LISTED = 20
+#: helper threads that prepare the next frames (FramePipeline.prepare); fewer on a processor with under four cores
+PREPARE_THREADS = 2
 NOMINAL_WIDTH = 1280  # px per camera of the ELP module; pixel-based defaults are tuned for it
 GYRO_SIGMA_DEG = 0.02  # gyro rotation prior per frame used by the default fusion parameters
 # truncation of the tracking model on the GPU, in voxels (4 mm at its 2 mm voxels; module docstring, "Model backends")
@@ -897,6 +910,38 @@ class _Ahead:
     near: Any = None  # the near check of that frame (ohs.vision.near_depth.NearCheck), made before the job began
 
 
+@dataclass(eq=False)
+class _Prepared:
+    """What the helpers make of a frame before its turn (module docstring, "A frame prepared before its turn"), kept
+    with the frame, and what it was made of."""
+
+    pictures: _DigestOnce  # the frame's raw pictures, which cannot be written meanwhile
+    rectifier: Rectifier
+    laser: LaserParams  # a copy: the settings the lines are looked for with
+    limits: tuple | None  # NearDepth.limits
+    pair: Future  # ((left_r, right_r), ms)
+    near: Future | None = None  # the near check's measurement, or None: an earlier pass kept it
+    lines: tuple[Future | None, Future | None] = (None, None)  # each picture's (LaserLines, ms)
+
+
+def _taken(fut: Future | None) -> Any:
+    """What a helper made, waited for when it is at it; None when it has not begun (it then never does) or failed:
+    the caller makes it, and meets the error if it is one."""
+    if fut is None or fut.cancel():
+        return None
+    try:
+        return fut.result()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("a frame's work ahead failed (%s): it is made in the frame's turn", exc)
+        return None
+
+
+def _lines_ahead(fut: Future | None, img: np.ndarray, p: LaserParams) -> tuple[LaserLines, float]:
+    """In a laser thread: a picture's lines and their time, from the helper that looked for them or found now."""
+    got = _taken(fut)
+    return got if got is not None else _timed(extract_laser_lines, img, p)
+
+
 @dataclass
 class _Held:
     """A frame of the scan's start, held back until the start is over (module docstring, "The scan's start")."""
@@ -1143,6 +1188,9 @@ class FramePipeline:
 
         self.cloud = LaserCloud()
         self._laser_pool: ThreadPoolExecutor | None = None  # made at the first frame with lasers
+        self._prep_pool: ThreadPoolExecutor | None = None  # the helpers of prepare, made when first asked
+        self._prep_lock = threading.Lock()
+        self._prep_own = threading.local()  # each helper's own near check (its matcher keeps buffers)
         self._clip_rays: tuple[np.ndarray, np.ndarray] | None = None  # per-pixel ray grid of a clip plane, on first use
         self._track_filter_gpu: TrackingFilterGpu | None | bool = None  # None: not tried yet; False: CPU
         self.gpu_fallbacks: dict[str, str] = {}  # GPU stages that failed during the run (now on the CPU): stage -> reason
@@ -1416,7 +1464,7 @@ class FramePipeline:
                 return
             t0 = time.perf_counter()
             self._settle_filter()
-            left_r, right_r = self.rectifier.rectify(nxt.left, nxt.right)
+            left_r, right_r = self._rectified(nxt)
             rect_ms = _ms(t0)
             nc = None
             if self.near is not None:  # kept beside the depth like a check made in the frame's own turn
@@ -1428,6 +1476,73 @@ class FramePipeline:
             return
         self._ahead = _Ahead(nxt, left_r, right_r, job, rect_ms, est, nc)
         tim["depth_ahead_start"] = _ms(t0)
+
+    # ------------------------------------------------------------------ a frame prepared before its turn
+    def prepare(self, frame: Any, lasers: bool = True, near: bool = True) -> None:
+        """Have what ``frame``'s pictures and the settings alone decide made by helper threads, for the ``process`` or
+        :meth:`laser_frame` of this same frame object to come (module docstring, "A frame prepared before its turn").
+        It never waits and may be called from the thread that reads the frames. ``lasers``: its lines are looked for;
+        ``near``: its near check is wanted. The results stay with the frame: as many are held as the caller holds
+        frames. The pictures are made read-only (:func:`digest_once`); a frame whose pictures are parts of another
+        array is left alone. On a closed pipeline nothing is done."""
+        once = getattr(frame, "_digest_once", None)
+        if once is None or not once.holds(frame):
+            digest_once(frame)
+            once = getattr(frame, "_digest_once", None)
+            if once is None or not once.holds(frame):
+                return
+        lp = replace(self.laser_params)
+        with self._prep_lock:
+            if self._closed:
+                return
+            if self._prep_pool is None:
+                n = max(1, min(PREPARE_THREADS, (os.cpu_count() or 1) - 2))
+                self._prep_pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="ohs-prepare")
+            pool, near_of = self._prep_pool, self.near
+            # the pair first: the helpers take the work in order, so what waits for the pair never holds it up
+            pair = pool.submit(_timed, self.rectifier.rectify, frame.left, frame.right)
+            job = _Prepared(once, self.rectifier, lp, None if near_of is None else near_of.limits, pair)
+            if near and near_of is not None and self.depth_estimator is not None:
+                job.near = pool.submit(self._measure_near, near_of, pair, frame)
+            if lasers and self.planes:
+                def find(side: int) -> tuple[LaserLines, float]:
+                    img = pair.result()[0][side]
+                    return _timed(extract_laser_lines, img, lp)
+
+                job.lines = (pool.submit(find, 0), pool.submit(find, 1) if lp.stereo_check else None)
+        frame._prepared = job
+
+    def _measure_near(self, near: NearDepth, pair: Future, frame: Any) -> NearCheck | None:
+        """In a helper thread: the near check of a frame, its switch not to be used; None when an earlier pass kept it."""
+        left_r, right_r = pair.result()[0]
+        cache = self.depth_cache
+        if cache is not None and cache.has_near(self._near_key(frame, _frame_digest(frame))):
+            return None
+        own = getattr(self._prep_own, "near", None)
+        if own is None or own.limits != near.limits:
+            own = self._prep_own.near = near.twin()
+        return own.check(left_r, right_r)
+
+    def _prepared(self, frame: Any) -> _Prepared | None:
+        """What was prepared of this very frame, when its pictures are still those it was made of."""
+        job = getattr(frame, "_prepared", None)
+        return job if job is not None and job.rectifier is self.rectifier and job.pictures.holds(frame) else None
+
+    def _rectified(self, frame: Any) -> tuple[np.ndarray, np.ndarray]:
+        """A frame's rectified pair, prepared or made now."""
+        job = self._prepared(frame)
+        got = _taken(job.pair) if job is not None else None
+        return got[0] if got is not None else self.rectifier.rectify(frame.left, frame.right)
+
+    def _begin_lines(self, frame: Any, left_r: np.ndarray, right_r: np.ndarray) -> tuple[Future, Future | None]:
+        """The laser lines of a frame's two pictures, looked for in the laser threads (which take what was prepared)."""
+        if self._laser_pool is None:
+            self._laser_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ohs-laser")
+        job = self._prepared(frame)
+        ahead = job.lines if job is not None and job.laser == self.laser_params else (None, None)
+        return (self._laser_pool.submit(_lines_ahead, ahead[0], left_r, self.laser_params),
+                self._laser_pool.submit(_lines_ahead, ahead[1], right_r, self.laser_params)
+                if self.laser_params.stereo_check else None)
 
     # ------------------------------------------------------------------ near depth (module docstring)
     def _match(self, est: DepthEstimator, mine: _Ahead | None, left_r: np.ndarray, right_r: np.ndarray
@@ -1447,22 +1562,35 @@ class FramePipeline:
         pictures, the rectification and the near search's limits only; the switch is taken from the memory each time."""
         cache = self.depth_cache
         if cache is None or frame_digest is None:
-            return self.near.check(left_r, right_r, self._near_on)
+            return self._near_measured(left_r, right_r, frame)
         t0 = time.perf_counter()
+        key = self._near_key(frame, frame_digest)
+        got = cache.get_near(key)
+        if got is not None:
+            return NearCheck(got[0], got[1], NearDepth.wanted(got[0], got[1], self._near_on), _ms(t0), got[2])
+        nc = self._near_measured(left_r, right_r, frame)
+        cache.put_near(key, nc.share, nc.picture, nc.agree)
+        return nc
+
+    def _near_measured(self, left_r: np.ndarray, right_r: np.ndarray, frame: Any) -> Any:
+        """A near check measured ahead (:meth:`prepare`), its switch from the memory as it is now, or made now."""
+        job = self._prepared(frame)
+        if job is not None and job.near is not None and job.limits == self.near.limits:
+            t0 = time.perf_counter()
+            nc = _taken(job.near)
+            if nc is not None:
+                return replace(nc, on=NearDepth.wanted(nc.share, nc.picture, self._near_on), ms=_ms(t0))
+        return self.near.check(left_r, right_r, self._near_on)
+
+    def _near_key(self, frame: Any, frame_digest: bytes) -> str:
+        """The key a frame's near check is kept under (``DepthCache.put_near``)."""
         self._depth_settings_digest()  # makes the rectification and calibration's digest
-        near = self.near
         h = hashlib.blake2b(digest_size=20)
         h.update(f"near{NEAR_VERSION}:{int(frame.index)}:".encode())
         h.update(frame_digest)
         h.update(self._calib_digest)
-        h.update(repr((near.W, near.H, near.fB, near.cut, near.z_min, near.far)).encode())
-        key = h.hexdigest()
-        got = cache.get_near(key)
-        if got is not None:
-            return NearCheck(got[0], got[1], NearDepth.wanted(got[0], got[1], self._near_on), _ms(t0), got[2])
-        nc = near.check(left_r, right_r, self._near_on)
-        cache.put_near(key, nc.share, nc.picture, nc.agree)
-        return nc
+        h.update(repr(self.near.limits).encode())
+        return h.hexdigest()
 
     def _estimator_for(self, nc: Any) -> DepthEstimator:
         """The matcher for a frame whose near check is ``nc``: the near search when it is switched on and can be had,
@@ -1688,7 +1816,7 @@ class FramePipeline:
             extra["depth_ahead"] = True
         else:
             t0 = time.perf_counter()
-            left_r, right_r = self.rectifier.rectify(frame.left, frame.right)
+            left_r, right_r = self._rectified(frame)
             tim["rectify"] = _ms(t0)
         if self._ps is not None and pose is None and p.mode == "markerless" and self.tracker is not None:
             self._ps_begin(left_r, t)  # the picture start runs beside the depth, collected when the tracker runs
@@ -1697,11 +1825,7 @@ class FramePipeline:
         # SGBM's own threads) and, when they take longer than it, while the frame is tracked
         futs = None
         if self.planes and lasers:
-            if self._laser_pool is None:
-                self._laser_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ohs-laser")
-            futs = (self._laser_pool.submit(_timed, extract_laser_lines, left_r, self.laser_params),
-                    self._laser_pool.submit(_timed, extract_laser_lines, right_r, self.laser_params)
-                    if self.laser_params.stereo_check else None)
+            futs = self._begin_lines(frame, left_r, right_r)
 
         depth = sigma = seen = None
         cache_key = kept = kept_put = None
@@ -1929,16 +2053,12 @@ class FramePipeline:
         tim: dict[str, float] = {}
         t_start = time.perf_counter()
         t0 = time.perf_counter()
-        left_r, right_r = self.rectifier.rectify(frame.left, frame.right)
+        left_r, right_r = self._rectified(frame)
         tim["rectify"] = _ms(t0)
         pts: dict[str, np.ndarray] = {}
         lines = lines_r = None
         if self.planes:
-            if self._laser_pool is None:
-                self._laser_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ohs-laser")
-            futs = (self._laser_pool.submit(_timed, extract_laser_lines, left_r, self.laser_params),
-                    self._laser_pool.submit(_timed, extract_laser_lines, right_r, self.laser_params)
-                    if self.laser_params.stereo_check else None)
+            futs = self._begin_lines(frame, left_r, right_r)
             dropped: dict[str, dict[str, int]] = {}
             lines, lines_r, pts, tim["laser_extract_cpu"], tim["laser_triangulate_cpu"], _ = _lines_then_points(
                 futs, partial(laser_points, left_r, right_r, self.K, self.baseline, self._laser_planes, self.laser_params,
@@ -2928,6 +3048,10 @@ class FramePipeline:
     def close(self) -> None:
         """Release the voxel grids and trackers. The pipeline cannot be used afterwards."""
         self._closed = True
+        with self._prep_lock:  # from here on prepare() begins nothing
+            pool, self._prep_pool = self._prep_pool, None
+        if pool is not None:  # what has not begun never does; what is running (a few ms) is waited for
+            pool.shutdown(wait=True, cancel_futures=True)
         self.drop_ahead()
         if self.depth_estimator is not None:  # its worker thread for a depth begun ahead ends
             self.depth_estimator.close()

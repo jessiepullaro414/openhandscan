@@ -449,6 +449,10 @@ class DepthCache:
         self._n["near_hits"] += 1
         return out
 
+    def has_near(self, key: str) -> bool:
+        """Whether a near check is kept under ``key`` (asked ahead, from a helper thread: not counted as a hit)."""
+        return key in self._near
+
     def _write_near(self) -> None:
         if not self._near_dirty:
             return
@@ -1445,22 +1449,28 @@ def process_recording(
     ahead_on = bool(p.depth_ahead) and os.environ.get("OHS_MESH_AHEAD") != "0" and poses is None and not cuts
 
     def begin(pos: int, frame: Any) -> None:
-        """In the reader's thread, for the depth kept between passes: a frame's pictures are digested before its turn
-        and, in a pass that looks each frame up (not one that begins each depth ahead), its kept depth is read."""
-        if pos in laser_set and not dots:  # no depth is made of it
-            return
+        """In the reader's thread. For the depth kept between passes: a frame's pictures are digested before its turn
+        and, in a pass that looks each frame up (not one that begins each depth ahead), its kept depth is read. And
+        what its pictures alone decide is begun in the pipeline's helper threads (FramePipeline.prepare)."""
+        laser_only = pos in laser_set and not dots  # no depth is made of it
         try:
-            digest_once(frame)
-            if ahead_on:
-                _frame_digest(frame)
-            else:
-                dcache.prefetch(int(frame.index), partial(pipe.kept_depth_keys, frame))
+            if dcache is not None and pipe.depth_estimator is not None and not laser_only:
+                digest_once(frame)
+                if ahead_on:
+                    _frame_digest(frame)
+                else:
+                    dcache.prefetch(int(frame.index), partial(pipe.kept_depth_keys, frame))
         except Exception as e:  # noqa: BLE001 - done in the frame's own turn, which fails then if it must
             log.debug("a frame's depth could not be looked up ahead (%s)", e)
+        try:
+            # at given poses with kept depth the first pass kept the near checks too: none is made ahead
+            pipe.prepare(frame, lasers=laser_only or not in_turn or kinds[pos] == "both",
+                         near=not laser_only and (poses is None or dcache is None))
+        except Exception as e:  # noqa: BLE001 - as above
+            log.debug("a frame could not be prepared ahead (%s)", e)
 
     # a thread reads the next frames meanwhile
-    frames = reader.iter_ahead(order, READ_AHEAD_FRAMES,
-                               begin=begin if dcache is not None and pipe.depth_estimator is not None else None)
+    frames = reader.iter_ahead(order, READ_AHEAD_FRAMES, begin=begin)
     peeked: list = []
     unread: list[Exception] = []  # why the frame asked for ahead could not be read: raised in that frame's turn
     pairs = zip(order, frames)
