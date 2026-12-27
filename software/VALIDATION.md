@@ -13704,7 +13704,8 @@ the processor in two stretches of the first stage (38 to 99 s and 605 to 691 s).
 | straighten | 504 s | the second fusion 339 s (151 s of it reading the kept depth), the joint laser fit 135 |
 | refine | 36 s | the laser shape 21, the anchoring 10 |
 
-Live, the first 60 s of the same scan at recorded pace: 34.4 followed pictures a second of 59.4; the same call takes 20.2 of the 60 s.
+Live, the first 60 s of the same scan at recorded pace: 34.4 followed pictures a second of 59.4; the call that makes the depth takes 20.2 of the 60 s. (Corrected 2026-12-27: this was first written as "the same call". With `[live] depth_ahead` off, the default, the live
+scan makes the blocking call, which is meant to wait, so the change below does not touch it.)
 
 **The wait.** A frame's depth is begun while the frame before is tracked. Its results were asked for with a copy that is not to wait (`is_blocking=False`) into an ordinary array. 385 s were spent in that one line. OpenCL does not promise that such a
 call returns at once, and here it came back only when the matching was done, so the card and the program took turns. The results now go to memory the driver allocated (`ohs/compute/stage.py`, as the ray cast already did), and are copied
@@ -13712,7 +13713,24 @@ to an array of the caller's when collected. The tracking filter did the same and
 
 **Checked:** depth and sigma bit for bit those of the blocking call, at three image sizes; no ordinary array is a target of a copy that is not to wait (fails on the code before); the neighbouring test files on the Radeon 680M and on the processor.
 
-**Not known yet:** what it gains on the laptop (at most the 385 s, less what then waits elsewhere). The mini PC gives no times at present: its processor ran at a quarter of its clock that evening, idle too.
+**On the laptop, before (e3ca6a5) and after (d14d697), 2026-12-27.** The call that begins a depth: 34 ms to 0.6 ms; a round with 40 ms of other work: 74 to 42 ms; the outputs identical every round.
+
+Live, the first 60 s of Scan 3 at recorded pace, one line of a test configuration changed. "Late" is from the picture handed over to its result ready:
+
+| `[live] depth_ahead` | version | followed pictures a second | late, middle / 95 % |
+|---|---|---|---|
+| off | before | 35.1 | 34 / 45 ms |
+| off | after | 35.7 | 34 / 44 ms |
+| on | before | 32.3, 33.3 | 60, 62 / 88, 82 ms |
+| on | after | 46.7, 43.8 | 45, 46 / 60, 64 ms |
+
+So on that card the option made the live scan worse before the change, and after it gives about 27 % more followed pictures, each about 12 ms later. No picture was lost in any run. Two of the three runs with the longest gaps between
+followed pictures (367 to 483 ms, against 117 ms) are runs with the option on after the change, the third is one before it; the cause was not looked for. Runs with much load from other programs were thrown out and repeated (six), so the
+rows are not evenly spaced in time. Not tried: the real scanner, fast movement, PNG recording. The default stays off: on the Radeon the option has not been measured again.
+
+Make mesh of 3,000 pictures (50 s) of a real scan: `mesh.ply`, `laser_points.ply` and `trajectory.csv` byte for byte the same before and after. That run did not use the joint laser fit, so the check does not cover it.
+
+**Not known yet:** what Make mesh gains on the laptop (at most the 385 s, less what then waits elsewhere); the first pair of timings was spoiled by other programs. The mini PC gives no times at present: its processor ran at a quarter of its clock that evening, idle too.
 
 ## What the metrics mean
 
