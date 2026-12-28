@@ -13848,7 +13848,16 @@ needs the frame before, is still decided in the frame's turn. Work not begun, fa
 | 4 | before | 883 | 600.1 | 244.9 | 27.1 |
 
 6 % less over the whole job. Mesh, laser points and trajectory of all three stages: the same bytes in all four runs. The gain in track is smaller than the time moved away from the main thread (near check 91 s, wait for the depth 94 s): the
-registration's `associate` took 103 s before and 240 s after. Why is not known. **Not measured yet:** the laptop.
+registration's `associate` took 103 s before and 240 s after. Why is not known.
+
+**On the laptop** (RTX 3070 Ti, evening of 2026-12-27; 9f15e13 against 985cf38, order old, new, new, old; profiler at 500 ms; the same bytes in all four runs of each input):
+
+| Input | before | after | track before | track after |
+|---|---|---|---|---|
+| scan1108, 5,869 pictures | 531, 510 s | 417, 414 s (-20 %) | 286, 262 s | 184, 181 s |
+| 3,000 pictures | 288, 287 s | 250, 251 s (-13 %) | 131, 131 s | 101, 102 s |
+
+The laptop itself was slower that evening than in the morning with the same old code (353 s and about 205 s then), with the same load from other programs; the cause is not known. So these runs compare with each other only, and the gain at the morning's speed is not measured. The live replay was slower too: 24 pictures/s with the app closed, against 36 and 42 in the morning.
 
 **Tried after it, left out** (same scan, same PC, the same bytes in every run):
 - *Python's thread switch interval at 0.5 and 0.1 ms instead of 5:* 822 and 836 s against 842 and 842 s. No clear gain.
