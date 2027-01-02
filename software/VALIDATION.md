@@ -13893,6 +13893,29 @@ not made from lie 0.121 mm away (median; worst tenth 0.387), against 0.139 (0.42
 them. But it covers only 17 % of the vertices, in patches, and edges fall away. Not built into Make mesh: the scan has too few
 laser lines for it. One scan only; flat patches only; sizes not checked.
 
+## An 11-line laser, simulated before buying one (2027-01-02): not worth it as it is
+
+The question: would a module with 11 parallel lines (635 nm, 5 mW in all, 2.99 degrees apart) in place of a level laser give the
+engine scan of 2027-01-01 enough laser lines? The sheets were cast from the scan's 6,126 camera positions onto its mesh, with the
+losses of the real upright lasers. The rule was fixed before the runs. Present fan taken as 90 degrees (not measured), so each new line
+has 0.27 of a present line's brightness.
+
+| rule | asked | low place, lines upright | side place, lines upright |
+|---|---|---|---|
+| mesh within 1 mm of a laser point, against today's 26.8 % | 2 x | 34.2 %, 1.28 x: fails | 32.8 %, 1.22 x: fails |
+| points given to the wrong line | 1 % | 0.14 to 0.20 % | 0.42 % |
+| error along the normal against today's uprights (median) | 1.5 x | 1.8 to 2.1 x: fails | 1.35 x |
+
+- With lines as bright as today's: 1.44 x and 1.47 x, so brightness alone does not change the answer. Level lines: 1.05 x.
+- Brightness, from 200 real pictures: at 0.5 of today's contrast 98 % of the points are still found, at 0.27 78 %, at 0.18 32 %, at 0.1 none.
+- The sheets reach far more than is read: with no losses at all the new layouts would cover 86 to 88 %. Of the lit spots both
+  cameras see, the uprights gave a reading at 22 and 26 %, the level lasers at 2.4 and 0.2 %.
+- The weakest assumption: where the uprights gave no reading a new line gives none either. The simulated part is matt, which
+  flatters the last two rows. One scan, one hand path.
+- On this scanner (cameras upside down) the laser the calibration calls `horizontal` sits in the housing's low place, and
+  `horizontal_2`, the one with 6,167 points, in the top one: the stored planes fit the housing only when turned 180 degrees.
+- A test with the real lasers dimmed to 100 ... 5 % gave no answer: nothing stood in front of the scanner.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
