@@ -13866,6 +13866,33 @@ The laptop itself was slower that evening than in the morning with the same old 
 
 These last four runs were sampled twice a second instead of a hundred times: the profiler itself takes about 8 % on this PC (842 to 773 s with the same code), so the tables above hold as comparisons, not as the time the app takes.
 
+## Live on the mini PC, and a surface from the laser lines alone (trial, 2027-01-01)
+
+An engine scan of 221 s made on the mini PC (Radeon 680M) with a calibration made while the scanner was warming up.
+
+**Live speed.** 45 s of it replayed at recorded pace through the live session, in the order old, new, ahead, ahead, new, old:
+
+| version | followed pictures a second | late, middle | depth, middle |
+|---|---|---|---|
+| 2026-12-19 (780e5ad) | 6.3, 8.2 | 150, 129 ms | 88, 77 ms |
+| d6c6075 | 9.1, 9.2 | 119, 117 ms | 60, 60 ms |
+| d6c6075 with `[live] depth_ahead` | 18.4, 18.8 | 107, 106 ms | (begun ahead) |
+
+No picture was lost in any of them. So the newest version is not slower here; this PC is slow for live tracking with any.
+Whether the live path is as accurate as before was not measured, and other programs on the PC were not stopped.
+
+**Where the roughness is.** 27 % of the mesh's vertices have a laser point within 1 mm. Roughness against a local quadratic on
+flat patches of 14 mm radius: cameras only 0.24 mm, finished mesh 0.15 where lines cover it and 0.22 where they hardly do. One
+upright line in one picture 0.03 to 0.06 mm; lines of different pictures on one patch 0.13 mm apart. The level lasers gave 5 %
+of the raw laser points.
+
+**The surface from the laser points alone** (a robust local quadratic, 2 mm wide, only where points lie all round a vertex):
+on the same vertices 0.122 -> 0.068 mm, rougher on 20 % of 190 patches. The same fit made from the mesh's own vertices gives
+0.082 against 0.053 on the vertices all three have, so it is more than smoothing. Laser points of the half of the time it was
+not made from lie 0.121 mm away (median; worst tenth 0.387), against 0.139 (0.424) for the finished mesh, which was made with
+them. But it covers only 17 % of the vertices, in patches, and edges fall away. Not built into Make mesh: the scan has too few
+laser lines for it. One scan only; flat patches only; sizes not checked.
+
 ## What the metrics mean
 
 - **Stereo errors** compare the estimated raw intrinsics/extrinsics (`K1`, `K2`, `R`, `T`) with
